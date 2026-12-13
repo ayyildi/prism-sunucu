@@ -1,0 +1,13 @@
+{
+  "name": "prism-breach-server",
+  "version": "1.0.0",
+  "description": "Prism Breach 3D çevrimiçi 1v1 oyun sunucusu (sıfır bağımlılık)",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test.js"
+  },
+  "engines": { "node": ">=18" },
+  "license": "UNLICENSED",
+  "private": true
+}
