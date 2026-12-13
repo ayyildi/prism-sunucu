@@ -9,12 +9,12 @@
     <title>Prism Breach 3D: Çekirdek Efsanesi</title>
     <meta
       name="description"
-      content="3D tuğla kırma, 200 bölümlü macera, yapay zeka antrenmanı ve düşük gecikmeli çevrimiçi 1v1 masa düellosu."
+      content="200 bölümlü, 20 farklı 3D temalı masaya, 20 özgün müziğe, özelleştirilebilir grafik ayarlarına, 20 renkli bisküviye ve özellik kartlarına sahip 3D Prizma kırma oyunu."
     />
     <meta property="og:title" content="Prism Breach 3D: Çekirdek Efsanesi" />
     <meta
       property="og:description"
-      content="3D tuğla kırma, 200 bölümlü macera, yapay zeka antrenmanı ve düşük gecikmeli çevrimiçi 1v1 masa düellosu."
+      content="200 bölümlü, 20 farklı 3D temalı masaya, 20 özgün müziğe, özelleştirilebilir grafik ayarlarına, 20 renkli bisküviye ve özellik kartlarına sahip 3D Prizma kırma oyunu."
     />
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
@@ -1964,10 +1964,10 @@
     </div>
 
     <script type="module">
-      const ONLINE_SERVER_URL = (() => {
-        const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-        return `${proto}//${window.location.host}/ws`;
-      })();
+      const ONLINE_SERVER_URL =
+        typeof window !== 'undefined' && window.location && window.location.host
+          ? `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}/ws`
+          : 'ws://localhost:3000/ws';
       import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.174.0/build/three.module.js';
 
       // =====================================================================
@@ -2866,8 +2866,8 @@
       // (sunucu msg.rules gönderirse o geçerli; yoksa bu sabitler)
       // ballSpeed bir ÇARPANDIR: gerçek hız = ballSpeed * FAIR_BASE_BALL_SPEED
       // ===================================================================
-      const FAIR_MATCH_STATS = { orbs: 10, baseDmg: 1, ballSpeed: 1.0, fireIntervalMs: 55 };
-      const FAIR_BASE_BALL_SPEED = 19;
+      const FAIR_MATCH_STATS = { orbs: 10, baseDmg: 1, ballSpeed: 1.0, fireIntervalMs: 110 };
+      const FAIR_BASE_BALL_SPEED = 15.8;
       const FAIR_HIT_GUARD_MS = 25; // aynı top aynı taştan bu süre içinde 2. kez can düşemez
 
       const VERSUS_TIERS = {
@@ -7804,15 +7804,11 @@
           }
         }
 
-        setArenaDimensions(isVersus) {
+        setArenaDimensions(isVersus, _online = false) {
           const wantCols = isVersus ? 8 : 9;
-          const wantDepth = isVersus ? 12.0 : 11.0;
-          const changed =
-            this.COLS !== wantCols ||
-            this.ARENA_D !== wantDepth ||
-            (isVersus ? this.gameMode !== 'versus' : this.gameMode === 'versus');
+          const changed = this.COLS !== wantCols || (isVersus ? this.gameMode !== 'versus' : this.gameMode === 'versus');
           if (isVersus) {
-            this.COLS = 8;
+            this.COLS = wantCols;
             this.CELL = 1.05;
             this.ARENA_W = this.COLS * this.CELL;
             this.ARENA_D = 12.0;
@@ -9679,18 +9675,29 @@
           return !this.online.isOnlineMatch || this.activePlayer === this.myPlayerIndex;
         }
 
-        applyServerScores(scores) {
-          if (!this.versus || !scores) return;
+        applyServerScores(scores, stoneCounts = null) {
+          if (!this.versus) return;
           const myIdx = this.myPlayerIndex;
           const oppIdx = myIdx === 0 ? 1 : 0;
-          if (Array.isArray(scores)) {
-            if (typeof scores[myIdx] === 'number') this.versus.playerScore = scores[myIdx];
-            if (typeof scores[oppIdx] === 'number') this.versus.rivalScore = scores[oppIdx];
-          } else if (typeof scores === 'object') {
-            if (typeof scores[myIdx] === 'number') this.versus.playerScore = scores[myIdx];
-            else if (typeof scores.player === 'number') this.versus.playerScore = scores.player;
-            if (typeof scores[oppIdx] === 'number') this.versus.rivalScore = scores[oppIdx];
-            else if (typeof scores.rival === 'number') this.versus.rivalScore = scores.rival;
+          if (scores) {
+            if (Array.isArray(scores)) {
+              if (typeof scores[myIdx] === 'number') this.versus.playerScore = scores[myIdx];
+              if (typeof scores[oppIdx] === 'number') this.versus.rivalScore = scores[oppIdx];
+            } else if (typeof scores === 'object') {
+              if (typeof scores[myIdx] === 'number') this.versus.playerScore = scores[myIdx];
+              else if (typeof scores.player === 'number') this.versus.playerScore = scores.player;
+              if (typeof scores[oppIdx] === 'number') this.versus.rivalScore = scores[oppIdx];
+              else if (typeof scores.rival === 'number') this.versus.rivalScore = scores.rival;
+            }
+          }
+          if (stoneCounts) {
+            if (Array.isArray(stoneCounts)) {
+              if (typeof stoneCounts[myIdx] === 'number') this.versus.playerStones = stoneCounts[myIdx];
+              if (typeof stoneCounts[oppIdx] === 'number') this.versus.rivalStones = stoneCounts[oppIdx];
+            } else if (typeof stoneCounts === 'object') {
+              if (typeof stoneCounts[myIdx] === 'number') this.versus.playerStones = stoneCounts[myIdx];
+              if (typeof stoneCounts[oppIdx] === 'number') this.versus.rivalStones = stoneCounts[oppIdx];
+            }
           }
         }
 
@@ -9755,7 +9762,7 @@
 
           this.fireTimer = 0;
           if (this.gameMode === 'versus' && this.online.isOnlineMatch) {
-            const equalSpeed = this.getFairBallSpeed();
+            const equalSpeed = this.onlineRules?.ballSpeed || 15.8;
             const power = 1;
             const vx = Math.cos(this.aimAngle) * equalSpeed * power;
             const vz = Math.sin(this.aimAngle) * equalSpeed * power;
@@ -10148,7 +10155,7 @@
             }
           }
           if (announce) {
-            this.spawnFloatingText3D(0, 2.1, 1.0, who === 'player' ? '🎯 SENİN SIRAN' : '🤖 RAKİBİN SIRASI', who === 'player' ? '#4ade80' : '#fda4af', 24, true);
+            this.spawnFloatingText3D(0, 2.1, 1.0, who === 'player' ? '🎯 SENİN SIRAN' : (v.isOnline ? '🌐 RAKİBİN SIRASI' : '🤖 RAKİBİN SIRASI'), who === 'player' ? '#4ade80' : '#fda4af', 24, true);
           }
           this.refereeCall(who);
           this.pushSnapshot(true);
@@ -11662,9 +11669,6 @@
         updateVersusTurn(dt) {
           const v = this.versus;
           if (!v) return;
-          const hasStone = this.blocks.some((b) => b.hp > 0 && !['pickup', 'coin', 'diamond', 'x2'].includes(b.type));
-          // AI: son taş kırıldığı an yeni simetrik masa
-          if (!v.isOnline && !hasStone) this.spawnVersusStoneWave(false);
           if (v.isOnline) {
             // Çevrimiçi modda istemci ASLA kendi başına sıra değiştirmez; yalnızca sunucudan gelen turn_change belirler
             if (this.pendingRivalShot && this.activePlayer !== this.myPlayerIndex && v.phase === 'aim') {
@@ -11681,7 +11685,9 @@
             if (v.phase !== 'flying') return;
 
             v.volleyTime += dt;
-            if (v.volleyTime > 9 || (!hasStone && this.activePlayer === this.myPlayerIndex)) this.clearVolley();
+            if (v.volleyTime > 14) {
+              for (const o of this.orbs) o.recalling = true;
+            }
 
             if (this.activePlayer === this.myPlayerIndex) {
               const busy = this.orbQueue.length > 0 || this.meteors.length > 0 || this.orbs.some((o) => o.owner !== 'rival');
@@ -11689,20 +11695,25 @@
               if (this.nextLauncherX !== null) {
                 this.launcherX = Math.max(-this.HALF_W + 0.65, Math.min(this.HALF_W - 0.65, this.nextLauncherX));
                 this.nextLauncherX = null;
+                this.sendWs({ type: 'aim', x: this.launcherX, angle: this.aimAngle, dragging: false });
               }
               v.phase = 'waiting_turn';
               this.playerReadyToAim = false;
               // Tek seferlik turn_end kilidi (çift paket / sıra atlama kesinlikle engellenir)
               if (this.activePlayer === this.myPlayerIndex && this.turnEndSentForId !== this.currentTurnId) {
                 this.turnEndSentForId = this.currentTurnId;
+                const stoneStates = [];
+                for (const b of this.blocks) {
+                  const sid = b.stoneId ?? b.netId;
+                  if (sid !== undefined && sid !== null && b.hp > 0) {
+                    stoneStates.push({ id: sid, hp: Math.max(1, Math.round(b.hp)) });
+                  }
+                }
                 this.sendWs({
                   type: 'turn_end',
                   turnId: this.currentTurnId,
-                  nextLauncherX: this.launcherX,
                   brokenStoneIds: [...this.shotBrokenIds],
-                  stoneStates: this.blocks
-                    .filter((b) => b.hp > 0 && b.stoneId !== undefined)
-                    .map((b) => ({ id: b.stoneId, hp: b.hp })),
+                  stoneStates,
                 });
                 this.shotBrokenIds = [];
               }
@@ -11721,7 +11732,9 @@
 
           // Güvenlik: çok uzun süren salvodaki misketler sahibine geri çağrılır
           v.volleyTime += dt;
-          if (v.volleyTime > 9) this.clearVolley();
+          if (v.volleyTime > 14) {
+            for (const o of this.orbs) o.recalling = true;
+          }
 
           if (v.turn === 'player') {
             const busy = this.orbQueue.length > 0 || this.meteors.length > 0 || this.orbs.some((o) => o.owner !== 'rival');
@@ -11735,51 +11748,6 @@
             const busy = this.rivalOrbQueue.length > 0 || this.meteors.length > 0 || this.orbs.some((o) => o.owner === 'rival');
             if (!busy) this.beginVersusTurn('player');
           }
-        }
-
-        clearVolley() {
-          this.orbQueue = [];
-          this.rivalOrbQueue = [];
-          for (const o of this.orbs) this.disposeObject3D(o.mesh);
-          this.orbs = [];
-        }
-
-        stopMatchClock() {
-          window.clearInterval(this.matchClock);
-          this.matchClock = null;
-        }
-
-        startMatchClock(sec) {
-          this.stopMatchClock();
-          if (!this.versus) return;
-          this.versus.timeLeft = Math.max(0, Number(sec) || 0);
-          this.pushSnapshot(true);
-          if (this.versus.timeLeft <= 0) return;
-          this.matchClock = window.setInterval(() => {
-            if (!this.versus || !this.online.isOnlineMatch) return this.stopMatchClock();
-            this.versus.timeLeft = Math.max(0, this.versus.timeLeft - 1);
-            if (this.versus.timeLeft <= 0) this.stopMatchClock();
-            this.pushSnapshot(true);
-          }, 1000);
-        }
-
-        syncServerStones(stones, refreshed) {
-          if (!Array.isArray(stones)) return;
-          const alive = new Map(stones.filter((st) => st && Number(st.hp) > 0).map((st) => [String(st.id), st]));
-          this.blocks = this.blocks.filter((b) => {
-            if (b.stoneId === undefined) return true;
-            const st = alive.get(String(b.stoneId));
-            if (!st || refreshed || b.hp <= 0) {
-              this.disposeObject3D(b.mesh);
-              return false;
-            }
-            b.hp = Number(st.hp);
-            b.maxHp = Number(st.maxHp) || b.maxHp;
-            b.labelAt = 0;
-            this.refreshBlockLabel(b);
-            return true;
-          });
-          this.spawnOnlineStones([...alive.values()], false);
         }
 
         setVersusDuration(sec) {
@@ -11906,7 +11874,6 @@
 
         finishVersusMatch(serverResult = null) {
           if (!this.versus || this.state === 'VERSUS_END') return;
-          this.stopMatchClock();
           const v = this.versus;
           const isOnline = Boolean(v.isOnline || serverResult);
           const tier = VERSUS_TIERS[v.tierKey] || VERSUS_TIERS.rookie;
@@ -11922,13 +11889,7 @@
           this.clearPranks();
           if (serverResult) {
             v.endReason = serverResult.reason || 'time';
-            if (serverResult.scores) this.applyServerScores(serverResult.scores);
-            if (Array.isArray(serverResult.stoneCounts)) {
-              const myIdx = this.myPlayerIndex;
-              const oppIdx = myIdx === 0 ? 1 : 0;
-              if (typeof serverResult.stoneCounts[myIdx] === 'number') v.playerStones = serverResult.stoneCounts[myIdx];
-              if (typeof serverResult.stoneCounts[oppIdx] === 'number') v.rivalStones = serverResult.stoneCounts[oppIdx];
-            }
+            if (serverResult.scores || serverResult.stoneCounts) this.applyServerScores(serverResult.scores, serverResult.stoneCounts);
           }
           this.pendingRivalShot = null;
           this.activeRivalShotMeta = null;
@@ -12021,7 +11982,7 @@
             this.sendWs({ type: 'ping', t: this.lastPingSentAt });
           };
           sendPing();
-          this.wsPingInterval = window.setInterval(sendPing, 3000);
+          this.wsPingInterval = window.setInterval(sendPing, 5000);
         }
 
         stopWsPingLoop() {
@@ -12041,7 +12002,7 @@
             this.ws = ws;
             const wakeTimer = window.setTimeout(() => {
               if (ws.readyState === WebSocket.CONNECTING) ws.close();
-            }, 12000);
+            }, 75000);
             ws.onopen = () => {
               clearTimeout(wakeTimer);
               if (this.disposed) return;
@@ -12083,7 +12044,7 @@
                 this.pushSnapshot(true);
               }
               clearTimeout(this.wsReconnectTimer);
-              this.wsReconnectTimer = window.setTimeout(() => this.connectOnlineSocket(), 1500);
+              this.wsReconnectTimer = window.setTimeout(() => this.connectOnlineSocket(), 3000);
             };
             ws.onerror = () => {
               // Handled cleanly by onclose reconnect backoff
@@ -12147,13 +12108,7 @@
           this.online.rematchRequested = false;
           this.online.oppRematchRequested = false;
           this.online.inQueue = true;
-          this.sendWs({
-            type: 'quick_match',
-            name: profile.name,
-            profile,
-            loadout,
-            durationSec: normalizeVsDuration(this.save.versusDuration),
-          });
+          this.sendWs({ type: 'quick_match', name: profile.name, profile, loadout, duration: normalizeVsDuration(this.save.versusDuration) });
           this.pushSnapshot(true);
         }
 
@@ -12174,7 +12129,7 @@
           this.playClick();
           this.connectOnlineSocket();
           if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-            this.online.roomError = '⏳ Sunucuya bağlanılıyor, lütfen tekrar dene.';
+            this.online.roomError = '⏳ Sunucu uyanıyor, lütfen tekrar dene.';
             this.pushSnapshot(true);
             return;
           }
@@ -12185,13 +12140,7 @@
           this.online.canRematch = false;
           this.online.rematchRequested = false;
           this.online.oppRematchRequested = false;
-          this.sendWs({
-            type: 'create_room',
-            name: profile.name,
-            profile,
-            loadout,
-            durationSec: normalizeVsDuration(this.save.versusDuration),
-          });
+          this.sendWs({ type: 'create_room', name: profile.name, profile, loadout, duration: normalizeVsDuration(this.save.versusDuration) });
           this.pushSnapshot(true);
         }
 
@@ -12233,7 +12182,6 @@
         }
 
         leaveOnlineMatch() {
-          this.stopMatchClock();
           if (this.online.isOnlineMatch || this.online.inQueue || this.online.roomWaiting || this.online.canRematch) {
             this.sendWs({ type: 'leave_match' });
           }
@@ -12306,7 +12254,7 @@
           return { x: rx, angle: rangle, vx: rvx, vz: rvz };
         }
 
-        syncOnlineBoardStones(aliveStoneIds, refreshedStones) {
+        syncOnlineBoardStones(aliveStoneIds, serverStones, waveSpawned = false) {
           if (Array.isArray(aliveStoneIds)) {
             const aliveSet = new Set(aliveStoneIds.map((id) => String(id)));
             const remaining = [];
@@ -12321,8 +12269,29 @@
             }
             this.blocks = remaining;
           }
-          if (Array.isArray(refreshedStones) && refreshedStones.length > 0) {
-            this.spawnOnlineStones(refreshedStones, false);
+          if (Array.isArray(serverStones) && serverStones.length > 0) {
+            const byId = new Map();
+            for (const b of this.blocks) {
+              const sid = b.stoneId ?? b.netId;
+              if (sid !== undefined && sid !== null) byId.set(String(sid), b);
+            }
+            const missing = [];
+            for (const st of serverStones) {
+              if (!st || st.id === undefined || st.id === null) continue;
+              const existing = byId.get(String(st.id));
+              if (existing) {
+                const srvHp = Math.max(1, Math.round(Number(st.hp) || existing.hp));
+                if (existing.hp !== srvHp) {
+                  existing.hp = srvHp;
+                  this.refreshBlockLabel(existing);
+                }
+              } else {
+                missing.push(st);
+              }
+            }
+            if (missing.length > 0) {
+              this.spawnOnlineStones(missing, false, waveSpawned);
+            }
           }
         }
 
@@ -12336,11 +12305,13 @@
                 ? 1 - this.myPlayerIndex
                 : this.myPlayerIndex;
 
+          const waveFlag = Boolean(msg.waveSpawned || (Array.isArray(msg.refreshedStones) && msg.refreshedStones.length > 0));
+          const syncList = Array.isArray(msg.stones) && msg.stones.length > 0 ? msg.stones : msg.refreshedStones;
+
           // Aynı turnId için çift gelen paketi güvenle yoksay (idempotent)
           if (nextTurnId === this.currentTurnId && nextActive === this.activePlayer && this.versus.phase === 'aim') {
-            if (msg.scores) this.applyServerScores(msg.scores);
-            this.syncServerStones(msg.stones, msg.boardRefreshed === true);
-            if (typeof msg.remainingSec === 'number') this.startMatchClock(msg.remainingSec);
+            if (msg.scores || msg.stoneCounts) this.applyServerScores(msg.scores, msg.stoneCounts);
+            this.syncOnlineBoardStones(msg.aliveStoneIds, syncList, waveFlag);
             this.pushSnapshot(false);
             return;
           }
@@ -12356,19 +12327,11 @@
 
           this.currentTurnId = nextTurnId;
           this.activePlayer = nextActive;
-          if (msg.scores) this.applyServerScores(msg.scores);
-          if (Array.isArray(msg.stoneCounts)) {
-            const myIdx = this.myPlayerIndex;
-            const oppIdx = myIdx === 0 ? 1 : 0;
-            if (typeof msg.stoneCounts[myIdx] === 'number') this.versus.playerStones = msg.stoneCounts[myIdx];
-            if (typeof msg.stoneCounts[oppIdx] === 'number') this.versus.rivalStones = msg.stoneCounts[oppIdx];
+          if (msg.scores || msg.stoneCounts) this.applyServerScores(msg.scores, msg.stoneCounts);
+          if (typeof msg.timeLeft === 'number') {
+            this.versus.timeLeft = Math.max(0, Number(msg.timeLeft) || 0);
           }
-          if (typeof msg.lastShooterX === 'number' && msg.lastShooterIndex !== this.myPlayerIndex) {
-            this.rivalTargetX = THREE.MathUtils.clamp(-msg.lastShooterX, -this.HALF_W + 0.65, this.HALF_W - 0.65);
-          }
-          this.isShooting = false;
-          if (typeof msg.remainingSec === 'number') this.startMatchClock(msg.remainingSec);
-          this.syncServerStones(msg.stones, msg.boardRefreshed === true);
+          this.syncOnlineBoardStones(msg.aliveStoneIds, syncList, waveFlag);
 
           const who = this.activePlayer === this.myPlayerIndex ? 'player' : 'rival';
           this.beginVersusTurn(who, !msg.isFinalEqualizingTurn);
@@ -12523,12 +12486,6 @@
                 this.spawnOnlineStones(msg.stones, false);
               }
               break;
-            case 'time_expired':
-              if (this.online.isOnlineMatch && this.versus) {
-                this.startMatchClock(0);
-                this.showToast('⚡ Son Eşitleme Turu!');
-              }
-              break;
             case 'timer_sync':
               if (this.state === 'VERSUS' && this.online.isOnlineMatch && this.versus) {
                 this.versus.timeLeft = Math.max(0, Number(msg.timeLeft) || 0);
@@ -12566,9 +12523,9 @@
           }
         }
 
-        spawnOnlineStones(serverStones, isInitial = false) {
+        spawnOnlineStones(serverStones, isInitial = false, showWaveBanner = !isInitial) {
           const rc = this.HALF_D / this.CELL - 0.5;
-          if (isInitial && this.obstacles.length === 0) {
+          if (isInitial) {
             const addVsObs = (type, col, row, extra = {}) => {
               const pos = this.gridToWorld(col, row);
               const ob = {
@@ -12619,25 +12576,18 @@
             const sid = st.id;
             if (this.blocks.some((blk) => blk.stoneId === sid || blk.netId === sid)) continue;
 
-            // AI Antrenman Modu ile birebir 8x12 simetrik ızgara yerleşimi (2. oyuncu 180° dönük görür)
-            let col = typeof st.col === 'number' ? st.col : 0;
-            let row = typeof st.rowOffset === 'number' ? rc + st.rowOffset : (st.row ?? rc);
+            // Yapay zeka eğitim sahasıyla 1:1 aynı koordinat sistemi
             let wx;
             let wz;
-            if (typeof st.col === 'number' && typeof st.rowOffset === 'number') {
-              if (this.myPlayerIndex === 1) {
-                col = this.COLS - 1 - st.col;
-                row = rc - st.rowOffset;
-              }
-              const pos = this.gridToWorld(col, row);
+            if (typeof st.col === 'number' && typeof st.row === 'number') {
+              const pos = this.gridToWorld(st.col, st.row);
               wx = pos.x;
               wz = pos.z;
             } else if (typeof st.nx === 'number' && typeof st.nz === 'number') {
-              const flip = this.myPlayerIndex === 1 ? -1 : 1;
-              wx = THREE.MathUtils.clamp(flip * st.nx * this.HALF_W, -this.HALF_W + 0.56, this.HALF_W - 0.56);
-              wz = THREE.MathUtils.clamp(flip * st.nz * this.HALF_D, this.RIVAL_Z + 1.15, this.LAUNCHER_Z - 1.15);
+              wx = THREE.MathUtils.clamp(st.nx * this.HALF_W, -this.HALF_W + 0.49, this.HALF_W - 0.49);
+              wz = THREE.MathUtils.clamp(st.nz * this.HALF_D, this.RIVAL_Z + 1.15, this.LAUNCHER_Z - 1.15);
             } else {
-              const pos = this.gridToWorld(col, row);
+              const pos = this.gridToWorld(st.col || 0, st.row || 0);
               wx = pos.x;
               wz = pos.z;
             }
@@ -12659,8 +12609,8 @@
               type: blockType,
               isBonusStone: isBonus,
               visualScale: 1.0,
-              col,
-              row,
+              col: st.col ?? 0,
+              row: st.row ?? 0,
               x: wx,
               z: wz,
               targetZ: wz,
@@ -12682,7 +12632,7 @@
             this.blocks.push(b);
             added++;
           }
-          if (!isInitial && added > 0) {
+          if (!isInitial && showWaveBanner && added > 0) {
             this.spawnFloatingText3D(0, 1.85, 0, '✨ YENİ GENİŞ TAŞLAR!', '#38bdf8', 21, true);
           }
         }
@@ -12711,7 +12661,12 @@
           this.onlineRules = {
             orbs: Math.max(1, Number(rules.orbs) || FAIR_MATCH_STATS.orbs),
             baseDmg: Math.max(1, Number(rules.baseDmg) || FAIR_MATCH_STATS.baseDmg),
-            ballSpeed: FAIR_BASE_BALL_SPEED * (Number(rules.ballSpeedMultiplier) > 0 ? Number(rules.ballSpeedMultiplier) : 1.0),
+            // Sunucu ballSpeed'i ÇARPAN (1.0) olarak gönderir; 4'ten küçük değer çarpan, büyük değer mutlak hız sayılır
+            ballSpeed: !(Number(rules.ballSpeed) > 0)
+              ? FAIR_MATCH_STATS.ballSpeed * FAIR_BASE_BALL_SPEED
+              : Number(rules.ballSpeed) <= 4
+                ? Number(rules.ballSpeed) * FAIR_BASE_BALL_SPEED
+                : Math.max(6, Number(rules.ballSpeed)),
             fireIntervalMs: Number(rules.fireIntervalMs) > 0 ? Number(rules.fireIntervalMs) : FAIR_MATCH_STATS.fireIntervalMs,
           };
           this.isShooting = false;
@@ -12738,8 +12693,7 @@
           this.online.oppSpeaking = false;
           this.online.speechBubbles = [];
 
-          // Antrenman (AI) moduyla birebir aynı masa boyutları ve kamera açıları
-          this.setArenaDimensions(true);
+          this.setArenaDimensions(true, false);
           this.buildWhitePuppet(this.online.opponent);
           this.buildReferee(this.online.isInitiator ? this.getMyRefereeId() : this.online.opponent.refereeId);
           this.audio.setBiomeTrack(this.currentLevel.themeIdx);
@@ -12774,7 +12728,7 @@
           this.rivalOrbQueue = [];
           this.rivalFireTimer = 0;
 
-          const duration = Number(msg.matchDurationSec) || 120;
+          const duration = Math.min(VERSUS_MAX_DURATION, Number(msg.duration) || VERSUS_DEFAULT_DURATION);
           const firstTurn = this.activePlayer === this.myPlayerIndex ? 'player' : 'rival';
           this.playerReadyToAim = firstTurn === 'player';
           this.pendingRivalShot = null;
@@ -12825,11 +12779,10 @@
             rewardDia: 25,
             newStreak: this.save.versusStats?.streak || 0,
           };
-          if (msg.scores) this.applyServerScores(msg.scores);
+          if (msg.scores || msg.stoneCounts) this.applyServerScores(msg.scores, msg.stoneCounts);
 
           this.spawnOnlineStones(Array.isArray(msg.stones) ? msg.stones : [], true);
           this.state = 'VERSUS';
-          this.startMatchClock(msg.remainingSec ?? duration);
           this.perfGraceUntil = performance.now() + 4000;
           this.perfSamples.length = 0;
           this.slowWindows = 0;
@@ -13428,7 +13381,7 @@
             if (this.gameMode !== 'versus') this.score += dmg * (1 + Math.floor(this.combo / 10));
             const meteorBonus = isOnline1v1 ? 1 : 1 + this.getCookieBonus('meteorCharge');
             const meteorUpg = isOnline1v1 ? 0 : (this.save.upgrades.meteor || 0) * 0.35;
-            // Versus (AI + Çevrimiçi 1v1) adil maç: meteor yalnızca hikaye modunda dolar
+            // AI ve çevrimiçi 1v1'de adalet için meteor dolmaz
             if (this.gameMode !== 'versus') {
               this.meteorCharge = Math.min(100, this.meteorCharge + (1.55 + meteorUpg) * meteorBonus);
             }
@@ -13959,8 +13912,8 @@
           }
           if (this.state === 'VERSUS' && this.online.isOnlineMatch && this.activePlayer === this.myPlayerIndex) {
             const now = performance.now();
-            // Anlık ve akıcı nişan senkronizasyonu: ilk dokunuşta hemen + en fazla 45 ms aralıkla gönder
-            if (isFirst || now - this.lastAimSentTs >= 45) {
+            // Gecikme azaltma: nişan paketini en fazla 100 ms aralıkla gönder
+            if (now - this.lastAimSentTs >= 100) {
               this.lastAimSentTs = now;
               this.sendWs({
                 type: 'aim',
@@ -14409,7 +14362,7 @@
         }
 
         triggerMeteorRain() {
-          if (this.gameMode === 'versus' || this.meteorCharge < 100 || (this.state !== 'AIMING' && this.state !== 'SHOOTING')) return;
+          if (this.gameMode === 'versus' || this.meteorCharge < 100 || (this.state !== 'AIMING' && this.state !== 'SHOOTING' && this.state !== 'VERSUS')) return;
           if (this.state === 'VERSUS' && (this.versus?.turn !== 'player' || !this.isMyOnlineTurn())) return;
           this.audio.unlock();
           this.meteorCharge = 0;
@@ -15610,7 +15563,7 @@
 
           if (this.state !== 'SHOOTING' && this.state !== 'VERSUS') return;
 
-          const activeSpeedMult = this.state === 'VERSUS' ? (this.versus?.phase === 'flying' && this.versus.volleyTime > 4.5 ? 1.8 : 1) : this.speedMult;
+          const activeSpeedMult = this.state === 'VERSUS' ? 1 : this.speedMult;
           const simDt = dt * activeSpeedMult;
           if (this.orbQueue.length > 0) {
             this.fireTimer -= simDt;
@@ -15629,7 +15582,7 @@
             }
           }
 
-          const steps = this.state === 'VERSUS' || activeSpeedMult >= 2 ? 8 : 4;
+          const steps = activeSpeedMult >= 2 ? 6 : 4;
           const stepDt = simDt / steps;
           const nowMs = performance.now();
           const superBounceLv = this.getActiveCardLevel('super_bounce');
@@ -17308,12 +17261,11 @@
             if (versusSubTab === 'online') {
               vsTabBody = `
                 ${characterPicker}
-                ${durationPicker}
                 <div class="vs-tier-card" style="border-color:rgba(52,211,153,0.45)">
                   <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
                     <span style="display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:700;color:${on.connected ? '#4ade80' : '#94a3b8'}">
                       <span class="online-dot ${on.connected ? '' : 'online-dot-off'}"></span>
-                      <span id="vs-presence-text">${on.connected ? `${on.onlineCount || 1} Çevrimiçi · ${on.queueCount || 0} Sırada${typeof on.pingMs === 'number' ? ` · ${on.pingMs} ms` : ''}` : '⏳ Sunucuya bağlanılıyor...'}</span>
+                      <span id="vs-presence-text">${on.connected ? `${on.onlineCount || 1} Çevrimiçi · ${on.queueCount || 0} Sırada` : '⏳ Sunucu uyanıyor...'}</span>
                     </span>
                     <span style="font-size:10.5px;color:#fde047;font-weight:700">🎤 Sesli Sohbet Hazır</span>
                   </div>
@@ -17339,7 +17291,7 @@
                   <div class="font-game" style="font-size:15px;color:#ffffff;display:flex;align-items:center;gap:7px">
                     ${svgIcon('globe', 16)}<span>Çevrimiçi Hızlı Eşleşme</span>
                   </div>
-                  <p style="margin:0;font-size:11px;color:#e0f2fe;line-height:1.4">Antrenman (AI) moduyla <b>birebir aynı masa, kamera açısı ve simetrik taş düzeni!</b> Sıraya girip gerçek rakiple sıfır gecikmeli 1v1 düelloya başla.</p>
+                  <p style="margin:0;font-size:11px;color:#e0f2fe;line-height:1.4">Sıraya gir! Başka bir gerçek oyuncuyla eşleştiğinde <b>karşı masadaki Beyaz Robot</b> rakibini temsil eder, elleriyle <b>kendi desenli topunu</b> yönlendirir, yanında <b>evcil bisküvisi</b> durur ve ikiniz <b>sırayla ateş edip mikrofonla konuşabilirsiniz!</b> Çevrimiçi maçta süreyi sunucu belirler.</p>
                   <div class="vs-reward-row">
                     <span class="vs-reward-chip" style="color:#fde047">🏆 Kazanan: +450★</span>
                     <span class="vs-reward-chip" style="color:#fcd34d">+720 🪙</span>
