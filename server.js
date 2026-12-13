@@ -1,576 +1,1059 @@
-const http = require('http');
-const WebSocket = require('ws');
+import express from 'express';
+import http from 'node:http';
+import path from 'node:path';
+import fs from 'node:fs';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import { WebSocketServer, WebSocket } from 'ws';
 
-const PORT = process.env.PORT || 3000;
+// ============================================================================
+// PRISM BREACH 3D — BAĞIMSIZ DÜŞÜK GECİKMELİ 1v1 WEBSOCKET SUNUCUSU
+// Antrenman (AI) Modu ile %100 Birebir: 8x12 Masa, 180° Simetrik Taşlar, Adil Kurallar
+// Kurulum: npm install && npm start (Render / Railway / Fly.io / VPS uyumlu)
+// ============================================================================
 
-const MATCH_RULES = {
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT) || 3000;
+
+// Antrenman (AI) Modu ile birebir aynı masa ve kural sabitleri
+const COLS = 8;
+const CELL = 1.05;
+const ARENA_W = COLS * CELL; // 8.4
+const ARENA_D = 12.0;
+const HALF_W = ARENA_W / 2; // 4.2
+const HALF_D = ARENA_D / 2; // 6.0
+const ROW_CENTER = HALF_D / CELL - 0.5;
+
+const FAIR_RULES = Object.freeze({
   orbs: 10,
   baseDmg: 1,
-  ballSpeedMultiplier: 1.0, // Ham hız değil, sadece orijinal hızın çarpanı
-  fireIntervalMs: 55,       // Eski seri atış ritmi
-  turnTimeSec: 20,
-  shotTimeoutSec: 15,
-  matchDurationSec: 120,
-  prankCooldownMs: 10000
-};
-
-const server = http.createServer((req, res) => {
-  res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
-  res.end('Prizma Ihlali 3D Server OK');
+  ballSpeedMultiplier: 1.0,
+  fireIntervalMs: 55,
 });
 
-const wss = new WebSocket.Server({ server });
+const VALID_DURATIONS = [60, 120, 300];
+const DEFAULT_DURATION_SEC = 120;
+const PRANK_KINDS = ['pie', 'gun', 'glove', 'horn', 'slap', 'coffee'];
 
-const rooms = new Map();
-let quickMatchQueue = [];
+const VALID_ORB_ELEMS = new Set([
+  'normal',
+  'fire',
+  'frost',
+  'bolt',
+  'poison',
+  'plasma',
+  'void',
+  'solar',
+  'sonic',
+  'titan',
+  'mix',
+]);
 
-function safeSend(ws, data) {
-  if (ws && ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify(data));
-  }
+const VALID_CHARACTERS = new Set(['robot', 'knight', 'cyber', 'alien', 'ninja']);
+const VALID_REFEREES = new Set(['classic', 'cyber', 'gold', 'ninja', 'alien']);
+
+const ROOM_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const MAX_WS_PAYLOAD_BYTES = 64 * 1024;
+const HEARTBEAT_INTERVAL_MS = 20_000;
+const VOLLEY_WATCHDOG_MS = 13_500;
+const AIM_IDLE_WATCHDOG_MS = 45_000;
+
+// ============================================================================
+// GÜVENLİK & VERİ DOĞRULAMA YARDIMCILARI
+// ============================================================================
+
+function normalizeDuration(raw) {
+  const n = Number(raw);
+  return VALID_DURATIONS.includes(n) ? n : DEFAULT_DURATION_SEC;
 }
 
-function broadcast(room, data) {
-  room.players.forEach((p) => safeSend(p.ws, data));
+function sanitizeName(raw) {
+  const cleaned = String(raw ?? '')
+    .replace(/[\u0000-\u001F\u007F<>]/g, '')
+    .trim()
+    .slice(0, 18);
+  return cleaned || 'Oyuncu';
 }
 
-function sanitizeProfile(raw, fallbackName = 'Oyuncu') {
-  const safe = { name: fallbackName, avatar: '' };
-  if (!raw || typeof raw !== 'object') return safe;
-
-  if (typeof raw.name === 'string') {
-    const cleaned = raw.name.replace(/[<>]/g, '').trim().slice(0, 18);
-    if (cleaned.length >= 2) safe.name = cleaned;
-  }
-
-  if (typeof raw.avatar === 'string') {
-    const trimmed = raw.avatar.trim();
+function sanitizeAvatar(raw) {
+  if (typeof raw !== 'string') return '🎯';
+  const trimmed = raw.trim();
+  if (!trimmed) return '🎯';
+  if (trimmed.startsWith('data:image/')) {
     if (
-      (trimmed.startsWith('data:image/') && trimmed.length <= 25000) ||
-      trimmed.length <= 16
+      trimmed.length <= 48_000 &&
+      /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/.test(trimmed)
     ) {
-      safe.avatar = trimmed;
+      return trimmed;
     }
+    return '🎯';
+  }
+  return trimmed.replace(/[\u0000-\u001F\u007F<>]/g, '').slice(0, 16) || '🎯';
+}
+
+function sanitizeSafeId(raw, fallback, maxLen = 32) {
+  const s = String(raw ?? '')
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, '')
+    .slice(0, maxLen);
+  return s || fallback;
+}
+
+function sanitizeProfile(rawProfile, fallbackName) {
+  const obj = rawProfile && typeof rawProfile === 'object' ? rawProfile : {};
+  return {
+    name: sanitizeName(obj.name ?? fallbackName),
+    avatar: sanitizeAvatar(obj.avatar),
+  };
+}
+
+function sanitizeLoadout(rawLoadout, profileName) {
+  const obj = rawLoadout && typeof rawLoadout === 'object' ? rawLoadout : {};
+  const charRaw = sanitizeSafeId(obj.characterId, 'robot', 16).toLowerCase();
+  const refRaw = sanitizeSafeId(obj.refereeId, 'classic', 16).toLowerCase();
+  const orbRaw = sanitizeSafeId(obj.orbId, 'mix', 16).toLowerCase();
+  return {
+    name: sanitizeName(obj.name ?? profileName),
+    cannonId: sanitizeSafeId(obj.cannonId, 'classic', 32),
+    cookieId: obj.cookieId ? sanitizeSafeId(obj.cookieId, '', 32) || null : null,
+    characterId: VALID_CHARACTERS.has(charRaw) ? charRaw : 'robot',
+    refereeId: VALID_REFEREES.has(refRaw) ? refRaw : 'classic',
+    orbId: VALID_ORB_ELEMS.has(orbRaw) ? orbRaw : 'mix',
+  };
+}
+
+function sanitizeRoomCode(raw) {
+  return String(raw ?? '')
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '')
+    .slice(0, 6);
+}
+
+function makeFreshPrankCd() {
+  return { pie: 0, gun: 0, glove: 0, horn: 0, slap: 0, coffee: 0 };
+}
+
+function isFiniteNum(v) {
+  return typeof v === 'number' && Number.isFinite(v);
+}
+
+function clamp(v, min, max) {
+  return Math.max(min, Math.min(max, v));
+}
+
+// ============================================================================
+// AI ANTRENMAN MODU İLE BİREBİR 180° SİMETRİK TAŞ DALGASI ÜRETİCİ
+// ============================================================================
+
+function stonePointsFor(type, isBonusStone) {
+  if (isBonusStone) return 25;
+  if (type === 'tnt' || type === 'laser') return 15;
+  if (type === 'ice') return 12;
+  return 10;
+}
+
+function cellToNorm(col, rowOffset) {
+  const wx = -HALF_W + (col + 0.5) * CELL;
+  const wz = -HALF_D + (ROW_CENTER + rowOffset + 0.5) * CELL;
+  return {
+    nx: Number((wx / HALF_W).toFixed(5)),
+    nz: Number((wz / HALF_D).toFixed(5)),
+  };
+}
+
+function generateSymmetricWave(match, isInitial) {
+  const baseStoneHp = Math.max(3, Math.round(FAIR_RULES.baseDmg * 3.1));
+  const minStoneHp = Math.max(2, Math.round(FAIR_RULES.baseDmg * 1.8));
+
+  const occupied = new Set();
+  occupied.add('0,0');
+  occupied.add(`${COLS - 1},0`);
+  for (const st of match.stones.values()) {
+    if (st.hp > 0) occupied.add(`${st.col},${st.rowOffset}`);
   }
 
-  return safe;
-}
+  const runPass = (skipOverride) => {
+    const added = [];
+    for (const k of [-2, -1, 0]) {
+      const mk = -k;
+      const isEdgeRow = k === -2;
+      for (let c = 0; c < COLS; c++) {
+        const mc = COLS - 1 - c;
+        if (k === 0 && c >= mc) continue;
+        const keyA = `${c},${k}`;
+        const keyB = `${mc},${mk}`;
+        if (occupied.has(keyA) || occupied.has(keyB)) continue;
 
-function generateRoomCode() {
-  let code;
-  do {
-    code = String(Math.floor(1000 + Math.random() * 9000));
-  } while (rooms.has(code));
-  return code;
-}
+        const skipChance =
+          skipOverride !== undefined ? skipOverride : isInitial ? (isEdgeRow ? 0.3 : 0.16) : 0.38;
+        if (Math.random() < skipChance) continue;
 
-function generateSymmetricStones(roundNumber = 1) {
-  const stones = [];
-  let idCounter = 1;
+        const roll = Math.random();
+        let type = 'normal';
+        let isBonusStone = false;
+        if (roll < 0.12) {
+          isBonusStone = true;
+        } else if (roll < 0.19) {
+          type = 'tnt';
+        } else if (roll < 0.25) {
+          type = 'laser';
+        } else if (roll < 0.33) {
+          type = 'ice';
+        }
 
-  const slots = [
-    { nx: -0.62, nz: -0.58 },
-    { nx: -0.18, nz: -0.62 },
-    { nx:  0.34, nz: -0.54 },
-    { nx: -0.52, nz: -0.26 },
-    { nx:  0.00, nz: -0.32 },
-    { nx:  0.54, nz: -0.24 },
-    { nx: -0.22, nz: -0.10 }
-  ];
+        const mult = isBonusStone ? 1.35 : type === 'tnt' ? 0.85 : type === 'ice' ? 0.88 : 1.0;
+        const hp = Math.max(minStoneHp, Math.round(baseStoneHp * mult * (0.78 + Math.random() * 0.44)));
+        const points = stonePointsFor(type, isBonusStone);
 
-  const jitterX = (Math.random() - 0.5) * 0.08;
-  const jitterZ = (Math.random() - 0.5) * 0.06;
-  const baseHp = 4 + Math.min((roundNumber - 1) * 2, 10);
+        const normA = cellToNorm(c, k);
+        const normB = cellToNorm(mc, mk);
 
-  slots.forEach((slot, idx) => {
-    let type = 'normal';
-    let hp = baseHp + (idx % 3) * 2;
-    let points = 10;
+        const stoneA = {
+          id: match.nextStoneId++,
+          col: c,
+          rowOffset: k,
+          nx: normA.nx,
+          nz: normA.nz,
+          type,
+          isBonusStone,
+          hp,
+          maxHp: hp,
+          points,
+        };
+        const stoneB = {
+          id: match.nextStoneId++,
+          col: mc,
+          rowOffset: mk,
+          nx: normB.nx,
+          nz: normB.nz,
+          type,
+          isBonusStone,
+          hp,
+          maxHp: hp,
+          points,
+        };
 
-    if (idx === 4) {
-      type = 'tnt';
-      hp = Math.max(3, Math.floor(baseHp * 0.75));
-      points = 25;
-    } else if (idx === 1) {
-      type = 'bonus';
-      hp = baseHp + 2;
-      points = 20;
+        match.stones.set(stoneA.id, stoneA);
+        match.stones.set(stoneB.id, stoneB);
+        occupied.add(keyA);
+        occupied.add(keyB);
+        added.push(stoneA, stoneB);
+      }
     }
-
-    const nx = Math.max(-0.82, Math.min(0.82, Number((slot.nx + jitterX).toFixed(3))));
-    const nz = Math.max(-0.78, Math.min(-0.08, Number((slot.nz + jitterZ).toFixed(3))));
-
-    const base = { hp, maxHp: hp, type, points, alive: true };
-    stones.push({ id: `r${roundNumber}_s${idCounter++}`, nx, nz, ...base });
-    stones.push({
-      id: `r${roundNumber}_s${idCounter++}`,
-      nx: Number((-nx).toFixed(3)),
-      nz: Number((-nz).toFixed(3)),
-      ...base
-    });
-  });
-
-  return stones;
-}
-
-function serializeStones(stones) {
-  return stones
-    .filter((s) => s.alive && s.hp > 0)
-    .map(({ id, nx, nz, hp, maxHp, type, points }) => ({
-      id, nx, nz, hp, maxHp, type, points
-    }));
-}
-
-function clearRoomTimers(room) {
-  if (room.turnTimer) {
-    clearTimeout(room.turnTimer);
-    room.turnTimer = null;
-  }
-  if (room.matchTimer) {
-    clearTimeout(room.matchTimer);
-    room.matchTimer = null;
-  }
-}
-
-function cleanupRoom(roomCode) {
-  const room = rooms.get(roomCode);
-  if (!room) return;
-  clearRoomTimers(room);
-  room.players.forEach((p) => {
-    if (p.ws) {
-      p.ws.roomCode = null;
-      p.ws.playerIndex = null;
-    }
-  });
-  rooms.delete(roomCode);
-}
-
-// Oyuncu çıkınca (buton ya da bağlantı kopması) rakip hükmen kazanır
-function leaveRoom(ws) {
-  removeFromQueue(ws);
-  const room = ws.roomCode ? rooms.get(ws.roomCode) : null;
-  if (!room) return;
-  const idx = room.players.findIndex((p) => p.ws === ws);
-  const opponent = room.players[1 - idx];
-  if (opponent && room.started && !room.finished) {
-    safeSend(opponent.ws, {
-      type: 'match_over',
-      reason: 'opponent_left',
-      scores: room.scores,
-      turnsTaken: room.turnsTaken,
-      profiles: room.players.map((p) => p.profile),
-      winner: 1 - idx
-    });
-  }
-  cleanupRoom(room.code);
-}
-
-function startTurnTimer(room, durationMs, timeoutReason) {
-  if (room.turnTimer) clearTimeout(room.turnTimer);
-  room.turnTimer = setTimeout(() => {
-    if (!rooms.has(room.code) || room.finished) return;
-    advanceTurn(room, [], null, timeoutReason);
-  }, durationMs);
-}
-
-function finishMatch(room, reason = 'equal_turns_complete') {
-  if (room.finished) return;
-  room.finished = true;
-  clearRoomTimers(room);
-
-  let winner = -1;
-  if (room.scores[0] > room.scores[1]) winner = 0;
-  else if (room.scores[1] > room.scores[0]) winner = 1;
-
-  broadcast(room, {
-    type: 'match_over',
-    reason,
-    scores: room.scores,
-    turnsTaken: room.turnsTaken,
-    profiles: room.players.map((p) => p.profile),
-    winner
-  });
-}
-
-function startMatch(room, startingPlayer = Math.floor(Math.random() * 2)) {
-  clearRoomTimers(room);
-
-  room.started = true;
-  room.finished = false;
-  room.timeExpired = false;
-  room.boardRound = 1;
-  room.turnId = 1;
-  room.activePlayer = startingPlayer;
-  room.turnState = 'aiming';
-  room.scores = [0, 0];
-  room.turnsTaken = [0, 0];
-  room.stones = generateSymmetricStones(room.boardRound);
-  room.rematchVotes = new Set();
-  room.startedAt = Date.now();
-  room.matchEndAt = room.startedAt + MATCH_RULES.matchDurationSec * 1000;
-
-  const profiles = room.players.map((p) => p.profile);
-  const currentStones = serializeStones(room.stones);
-
-  room.players.forEach((p, idx) => {
-    p.lastAimAt = 0;
-    p.lastPrankAt = 0;
-    safeSend(p.ws, {
-      type: 'match_start',
-      roomCode: room.code,
-      playerIndex: idx,
-      activePlayer: room.activePlayer,
-      turnId: room.turnId,
-      rules: MATCH_RULES,
-      profiles,
-      scores: room.scores,
-      turnsTaken: room.turnsTaken,
-      stones: currentStones,
-      remainingSec: MATCH_RULES.matchDurationSec,
-      matchDurationSec: MATCH_RULES.matchDurationSec,
-      serverNow: Date.now()
-    });
-  });
-
-  room.matchTimer = setTimeout(() => {
-    if (!rooms.has(room.code) || room.finished) return;
-    room.timeExpired = true;
-    broadcast(room, {
-      type: 'time_expired',
-      turnsTaken: room.turnsTaken,
-      activePlayer: room.activePlayer,
-      remainingSec: 0
-    });
-  }, MATCH_RULES.matchDurationSec * 1000);
-
-  startTurnTimer(room, (MATCH_RULES.turnTimeSec + 2) * 1000, 'aim_timeout');
-}
-
-function advanceTurn(room, brokenStoneIds = [], stoneStates = null, reason = 'normal') {
-  if (room.finished) return;
-
-  const shooter = room.activePlayer;
-  const stoneMap = new Map(room.stones.map((s) => [s.id, s]));
-  const breakStone = (st) => {
-    st.alive = false;
-    st.hp = 0;
-    room.scores[shooter] += st.points;
+    return added;
   };
 
-  // 1. Önce kırıldığı bildirilen taşları düş
+  let created = runPass();
+  if ((isInitial && match.stones.size < 14) || (!isInitial && created.length < 6)) {
+    created = created.concat(runPass(0.15));
+  }
+  return created;
+}
+
+function serializeStones(match) {
+  return Array.from(match.stones.values()).filter((s) => s.hp > 0);
+}
+
+// ============================================================================
+// SUNUCU DURUMU & MAÇ YÖNETİMİ
+// ============================================================================
+
+const clients = new Map();
+const queue = [];
+const rooms = new Map();
+const matches = new Map();
+
+let presenceTimer = null;
+
+function sendJson(client, payload) {
+  if (client.ws.readyState !== WebSocket.OPEN) return;
+  try {
+    client.ws.send(JSON.stringify(payload));
+  } catch {}
+}
+
+function broadcastPresence() {
+  if (presenceTimer) return;
+  presenceTimer = setTimeout(() => {
+    presenceTimer = null;
+    const msg = JSON.stringify({
+      type: 'presence',
+      onlineCount: clients.size,
+      queueCount: queue.length,
+    });
+    for (const c of clients.values()) {
+      if (c.ws.readyState === WebSocket.OPEN) {
+        try {
+          c.ws.send(msg);
+        } catch {}
+      }
+    }
+  }, 60);
+}
+
+function removeFromQueue(client) {
+  if (!client.inQueue) return;
+  client.inQueue = false;
+  const idx = queue.indexOf(client.id);
+  if (idx !== -1) queue.splice(idx, 1);
+}
+
+function removeHostedRoom(client) {
+  if (!client.roomCode) return;
+  const room = rooms.get(client.roomCode);
+  if (room && room.hostId === client.id) {
+    rooms.delete(client.roomCode);
+  }
+  client.roomCode = null;
+}
+
+function generateUniqueRoomCode() {
+  for (let attempt = 0; attempt < 64; attempt++) {
+    let code = '';
+    const bytes = crypto.randomBytes(4);
+    for (let i = 0; i < 4; i++) {
+      code += ROOM_CODE_ALPHABET[bytes[i] % ROOM_CODE_ALPHABET.length];
+    }
+    if (!rooms.has(code)) return code;
+  }
+  return crypto.randomBytes(3).toString('hex').toUpperCase().slice(0, 6);
+}
+
+function clearMatchTimers(match) {
+  if (match.clockTimer) {
+    clearInterval(match.clockTimer);
+    match.clockTimer = null;
+  }
+  if (match.watchdogTimer) {
+    clearTimeout(match.watchdogTimer);
+    match.watchdogTimer = null;
+  }
+}
+
+function scheduleTurnWatchdog(match, delayMs) {
+  if (match.watchdogTimer) {
+    clearTimeout(match.watchdogTimer);
+    match.watchdogTimer = null;
+  }
+  if (match.finished) return;
+  const watchedTurnId = match.turnId;
+  match.watchdogTimer = setTimeout(() => {
+    match.watchdogTimer = null;
+    if (match.finished || match.turnId !== watchedTurnId) return;
+    advanceTurn(match, match.activePlayer, [], [], null);
+  }, delayMs);
+}
+
+function buildOpponentPayload(opp) {
+  return {
+    name: opp.profile.name,
+    avatar: opp.profile.avatar,
+    cannonId: opp.loadout.cannonId,
+    cookieId: opp.loadout.cookieId,
+    characterId: opp.loadout.characterId,
+    refereeId: opp.loadout.refereeId,
+    orbId: opp.loadout.orbId,
+    micActive: false,
+  };
+}
+
+function startMatch(p0, p1, durationSec, roomCode, firstStarter = 0) {
+  removeFromQueue(p0);
+  removeFromQueue(p1);
+  if (roomCode) rooms.delete(roomCode);
+
+  const matchId = crypto.randomUUID();
+  const safeDuration = normalizeDuration(durationSec);
+
+  const match = {
+    id: matchId,
+    roomCode,
+    players: [p0, p1],
+    durationSec: safeDuration,
+    remainingSec: safeDuration,
+    firstStarter,
+    activePlayer: firstStarter,
+    turnId: 1,
+    turnShooting: false,
+    isFinalEqualizingTurn: false,
+    finished: false,
+    scores: [0, 0],
+    stoneCounts: [0, 0],
+    prankCd: [makeFreshPrankCd(), makeFreshPrankCd()],
+    prankUsedThisTurn: [false, false],
+    rematchReady: [false, false],
+    nextStoneId: 1,
+    stones: new Map(),
+    clockTimer: null,
+    watchdogTimer: null,
+  };
+
+  p0.matchId = matchId;
+  p0.playerIndex = 0;
+  p0.roomCode = roomCode;
+  p1.matchId = matchId;
+  p1.playerIndex = 1;
+  p1.roomCode = roomCode;
+
+  generateSymmetricWave(match, true);
+  matches.set(matchId, match);
+
+  const stonesArr = serializeStones(match);
+  const profiles = [p0.profile, p1.profile];
+  const playersInfo = [buildOpponentPayload(p0), buildOpponentPayload(p1)];
+
+  for (const idx of [0, 1]) {
+    const me = match.players[idx];
+    const opp = match.players[1 - idx];
+    sendJson(me, {
+      type: 'match_start',
+      matchId,
+      roomCode,
+      playerIndex: idx,
+      isInitiator: idx === 0,
+      activePlayer: match.activePlayer,
+      turnId: match.turnId,
+      matchDurationSec: safeDuration,
+      remainingSec: safeDuration,
+      rules: FAIR_RULES,
+      scores: [...match.scores],
+      stoneCounts: [...match.stoneCounts],
+      profiles,
+      players: playersInfo,
+      opponent: buildOpponentPayload(opp),
+      stones: stonesArr,
+    });
+  }
+
+  match.clockTimer = setInterval(() => {
+    if (match.finished) {
+      clearMatchTimers(match);
+      return;
+    }
+    if (match.remainingSec > 0) {
+      match.remainingSec = Math.max(0, match.remainingSec - 1);
+      if (match.remainingSec <= 10 || match.remainingSec % 5 === 0) {
+        for (const p of match.players) {
+          sendJson(p, { type: 'timer_sync', timeLeft: match.remainingSec });
+        }
+      }
+      if (match.remainingSec === 0) {
+        if (match.activePlayer === match.firstStarter && !match.isFinalEqualizingTurn) {
+          for (const p of match.players) {
+            sendJson(p, { type: 'time_expired' });
+          }
+        } else if (!match.turnShooting) {
+          finishMatch(match, 'time', null);
+        }
+      }
+    }
+  }, 1000);
+
+  scheduleTurnWatchdog(match, AIM_IDLE_WATCHDOG_MS);
+  broadcastPresence();
+  return match;
+}
+
+function finishMatch(match, reason, forcedWinner) {
+  if (match.finished) return;
+  match.finished = true;
+  clearMatchTimers(match);
+
+  let winner;
+  if (forcedWinner === 0 || forcedWinner === 1) {
+    winner = forcedWinner;
+  } else if (match.scores[0] > match.scores[1]) {
+    winner = 0;
+  } else if (match.scores[1] > match.scores[0]) {
+    winner = 1;
+  } else {
+    winner = 'draw';
+  }
+
+  for (const p of match.players) {
+    if (p.ws.readyState === WebSocket.OPEN) {
+      sendJson(p, {
+        type: 'match_over',
+        reason,
+        winner,
+        scores: [...match.scores],
+        stoneCounts: [...match.stoneCounts],
+      });
+    }
+  }
+
+  if (reason !== 'time') {
+    detachAndDeleteMatch(match);
+  }
+}
+
+function detachAndDeleteMatch(match) {
+  clearMatchTimers(match);
+  for (const p of match.players) {
+    if (p.matchId === match.id) {
+      p.matchId = null;
+      p.playerIndex = null;
+      p.roomCode = null;
+    }
+  }
+  matches.delete(match.id);
+}
+
+function advanceTurn(match, shooterIdx, brokenStoneIds, stoneStates, nextLauncherX) {
+  if (match.finished) return;
+  if (match.watchdogTimer) {
+    clearTimeout(match.watchdogTimer);
+    match.watchdogTimer = null;
+  }
+
+  let brokeBonus = false;
+  const processedBroken = new Set();
+
   if (Array.isArray(brokenStoneIds)) {
-    new Set(brokenStoneIds).forEach((id) => {
-      const st = stoneMap.get(id);
-      if (st && st.alive) breakStone(st);
-    });
+    for (const rawId of brokenStoneIds.slice(0, 64)) {
+      const id = Number(rawId);
+      if (!Number.isInteger(id) || processedBroken.has(id)) continue;
+      const st = match.stones.get(id);
+      if (!st || st.hp <= 0) continue;
+      processedBroken.add(id);
+      st.hp = 0;
+      match.stones.delete(id);
+      match.scores[shooterIdx] += st.points;
+      match.stoneCounts[shooterIdx] += st.isBonusStone ? 2 : 1;
+      if (st.isBonusStone) brokeBonus = true;
+    }
   }
 
-  // 2. Atış yapanın bildirdiği kesin masa durumunu senkronla
   if (Array.isArray(stoneStates)) {
-    const aliveFromShooter = new Map();
-    stoneStates.forEach((item) => {
-      if (item && typeof item.id === 'string') {
-        aliveFromShooter.set(item.id, Number(item.hp));
+    for (const entry of stoneStates.slice(0, 64)) {
+      if (!entry || typeof entry !== 'object') continue;
+      const id = Number(entry.id);
+      const hp = Math.round(Number(entry.hp));
+      if (!Number.isInteger(id) || !Number.isFinite(hp)) continue;
+      const st = match.stones.get(id);
+      if (!st) continue;
+      if (hp >= 1 && hp < st.hp) {
+        st.hp = hp;
       }
-    });
-
-    room.stones.forEach((st) => {
-      if (!st.alive) return;
-      if (!aliveFromShooter.has(st.id)) {
-        breakStone(st);
-        return;
-      }
-      const reportedHp = Math.floor(aliveFromShooter.get(st.id));
-      if (Number.isNaN(reportedHp)) return;
-      if (reportedHp <= 0) breakStone(st);
-      else st.hp = Math.min(st.hp, reportedHp); // Can sadece düşebilir
-    });
+    }
   }
 
-  room.turnsTaken[shooter] += 1;
+  if (brokeBonus) {
+    for (const k of PRANK_KINDS) {
+      match.prankCd[shooterIdx][k] = 0;
+    }
+  }
 
-  if (room.timeExpired && room.turnsTaken[0] === room.turnsTaken[1]) {
-    finishMatch(room, 'time_up_equal_turns');
+  if (match.remainingSec <= 0) {
+    const secondPlayer = match.firstStarter === 0 ? 1 : 0;
+    if (match.isFinalEqualizingTurn || shooterIdx === secondPlayer) {
+      finishMatch(match, 'time', null);
+      return;
+    }
+    match.isFinalEqualizingTurn = true;
+  }
+
+  let boardRefreshed = false;
+  if (match.stones.size === 0) {
+    generateSymmetricWave(match, false);
+    boardRefreshed = true;
+  } else if (match.stones.size < 12) {
+    generateSymmetricWave(match, false);
+  }
+
+  const nextActive = shooterIdx === 0 ? 1 : 0;
+  match.turnId += 1;
+  match.activePlayer = nextActive;
+  match.turnShooting = false;
+  match.prankUsedThisTurn = [false, false];
+  for (const k of PRANK_KINDS) {
+    match.prankCd[nextActive][k] = Math.max(0, match.prankCd[nextActive][k] - 1);
+  }
+
+  const clampedX =
+    nextLauncherX !== null && isFiniteNum(nextLauncherX)
+      ? clamp(nextLauncherX, -HALF_W + 0.65, HALF_W - 0.65)
+      : null;
+
+  const payload = {
+    type: 'turn_change',
+    turnId: match.turnId,
+    activePlayer: match.activePlayer,
+    scores: [...match.scores],
+    stoneCounts: [...match.stoneCounts],
+    stones: serializeStones(match),
+    boardRefreshed,
+    remainingSec: match.remainingSec,
+    isFinalEqualizingTurn: match.isFinalEqualizingTurn,
+    lastShooterIndex: shooterIdx,
+    lastShooterX: clampedX,
+  };
+
+  for (const p of match.players) {
+    sendJson(p, payload);
+  }
+
+  scheduleTurnWatchdog(match, AIM_IDLE_WATCHDOG_MS);
+}
+
+function tryMatchQueue(joining) {
+  for (let i = queue.length - 1; i >= 0; i--) {
+    const cand = clients.get(queue[i]);
+    if (!cand || cand.ws.readyState !== WebSocket.OPEN || cand.matchId || !cand.inQueue) {
+      queue.splice(i, 1);
+    }
+  }
+
+  let matchIdx = queue.findIndex((id) => {
+    if (id === joining.id) return false;
+    const c = clients.get(id);
+    return c && c.preferredDuration === joining.preferredDuration;
+  });
+  if (matchIdx === -1) {
+    matchIdx = queue.findIndex((id) => id !== joining.id);
+  }
+
+  if (matchIdx === -1) return false;
+  const oppId = queue.splice(matchIdx, 1)[0];
+  const opp = clients.get(oppId);
+  if (!opp) return false;
+
+  opp.inQueue = false;
+  joining.inQueue = false;
+  startMatch(opp, joining, opp.preferredDuration, null, 0);
+  return true;
+}
+
+function handleClientLeaveOrDisconnect(client, isDisconnect) {
+  removeFromQueue(client);
+  removeHostedRoom(client);
+
+  if (client.matchId) {
+    const match = matches.get(client.matchId);
+    if (match) {
+      if (!match.finished) {
+        const oppIdx = client.playerIndex === 0 ? 1 : 0;
+        finishMatch(match, isDisconnect ? 'disconnect' : 'opponent_left', oppIdx);
+      } else {
+        detachAndDeleteMatch(match);
+      }
+    } else {
+      client.matchId = null;
+      client.playerIndex = null;
+    }
+  }
+}
+
+// ============================================================================
+// WEBSOCKET MESAJ YÖNLENDİRİCİSİ
+// ============================================================================
+
+function handleMessage(client, raw) {
+  const now = Date.now();
+  if (now - client.rateWindowStart >= 1000) {
+    client.rateWindowStart = now;
+    client.rateCount = 1;
+  } else {
+    client.rateCount += 1;
+    if (client.rateCount > 90) return;
+  }
+
+  let msg;
+  try {
+    const text = typeof raw === 'string' ? raw : raw.toString('utf8');
+    const parsed = JSON.parse(text);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+    msg = parsed;
+  } catch {
     return;
   }
 
-  // 3. Masa tamamen temizlendiyse yeni 180° simetrik taşlar üret
-  let boardRefreshed = false;
-  if (!room.stones.some((s) => s.alive && s.hp > 0)) {
-    room.boardRound += 1;
-    room.stones = generateSymmetricStones(room.boardRound);
-    boardRefreshed = true;
-  }
+  const type = typeof msg.type === 'string' ? msg.type : '';
+  if (!type) return;
 
-  room.turnId += 1;
-  room.activePlayer = 1 - shooter;
-  room.turnState = 'aiming';
-
-  const isFinalEqualizingTurn =
-    room.timeExpired && room.turnsTaken[room.activePlayer] < room.turnsTaken[shooter];
-
-  const remainingSec = Math.max(0, Math.ceil((room.matchEndAt - Date.now()) / 1000));
-  const syncedStones = serializeStones(room.stones);
-
-  broadcast(room, {
-    type: 'turn_change',
-    turnId: room.turnId,
-    activePlayer: room.activePlayer,
-    scores: room.scores,
-    turnsTaken: room.turnsTaken,
-    remainingSec,
-    reason,
-    isFinalEqualizingTurn,
-    boardRefreshed,
-    stones: syncedStones,
-    refreshedStones: boardRefreshed ? syncedStones : null
-  });
-
-  startTurnTimer(room, (MATCH_RULES.turnTimeSec + 2) * 1000, 'aim_timeout');
-}
-
-function createRoomWithPlayers(ws0, ws1 = null) {
-  const code = generateRoomCode();
-  const room = {
-    code,
-    players: [{
-      ws: ws0,
-      profile: ws0.profile || sanitizeProfile(null, 'Oyuncu 1'),
-      lastAimAt: 0,
-      lastPrankAt: 0
-    }],
-    started: false,
-    finished: false,
-    timeExpired: false,
-    boardRound: 1,
-    turnId: 0,
-    activePlayer: 0,
-    turnState: 'aiming',
-    scores: [0, 0],
-    turnsTaken: [0, 0],
-    stones: [],
-    turnTimer: null,
-    matchTimer: null,
-    rematchVotes: new Set()
-  };
-
-  ws0.roomCode = code;
-  ws0.playerIndex = 0;
-
-  if (ws1) {
-    room.players.push({
-      ws: ws1,
-      profile: ws1.profile || sanitizeProfile(null, 'Oyuncu 2'),
-      lastAimAt: 0,
-      lastPrankAt: 0
+  if (type === 'ping') {
+    sendJson(client, {
+      type: 'pong',
+      t: isFiniteNum(msg.t) ? msg.t : now,
+      serverTime: now,
     });
-    ws1.roomCode = code;
-    ws1.playerIndex = 1;
+    return;
   }
 
-  rooms.set(code, room);
-  return room;
-}
+  switch (type) {
+    case 'quick_match': {
+      handleClientLeaveOrDisconnect(client, false);
+      client.profile = sanitizeProfile(msg.profile, msg.name);
+      client.loadout = sanitizeLoadout(msg.loadout, client.profile.name);
+      client.preferredDuration = normalizeDuration(msg.durationSec ?? msg.matchDurationSec);
 
-function removeFromQueue(ws) {
-  quickMatchQueue = quickMatchQueue.filter((client) => client !== ws && client.readyState === WebSocket.OPEN);
-}
-
-wss.on('connection', (ws) => {
-  ws.isAlive = true;
-  ws.roomCode = null;
-  ws.playerIndex = null;
-  ws.profile = sanitizeProfile(null, 'Oyuncu');
-
-  ws.on('pong', () => {
-    ws.isAlive = true;
-  });
-
-  ws.on('message', (raw) => {
-    let msg;
-    try {
-      msg = JSON.parse(raw);
-    } catch {
-      return;
-    }
-    if (!msg || typeof msg.type !== 'string') return;
-
-    if (msg.type === 'ping') {
-      safeSend(ws, { type: 'pong', t: msg.t, serverNow: Date.now() });
-      return;
-    }
-
-    if (msg.type === 'update_profile') {
-      ws.profile = sanitizeProfile(msg.profile, ws.profile.name);
-      return;
-    }
-
-    if (msg.type === 'leave_match') {
-      leaveRoom(ws);
-      return;
-    }
-
-    if (msg.type === 'quick_match' || msg.type === 'find_match') {
-      leaveRoom(ws);
-      if (msg.profile) ws.profile = sanitizeProfile(msg.profile, 'Oyuncu');
-
-      if (quickMatchQueue.length > 0) {
-        const opponent = quickMatchQueue.shift();
-        if (opponent && opponent !== ws && opponent.readyState === WebSocket.OPEN) {
-          const room = createRoomWithPlayers(opponent, ws);
-          startMatch(room);
-          return;
-        }
+      if (!tryMatchQueue(client)) {
+        client.inQueue = true;
+        queue.push(client.id);
+        sendJson(client, { type: 'queue_joined', queueCount: queue.length });
+        broadcastPresence();
       }
-
-      quickMatchQueue.push(ws);
-      safeSend(ws, { type: 'waiting_match' });
       return;
     }
 
-    if (msg.type === 'create_room') {
-      leaveRoom(ws);
-      if (msg.profile) ws.profile = sanitizeProfile(msg.profile, 'Oyuncu 1');
+    case 'create_room': {
+      handleClientLeaveOrDisconnect(client, false);
+      client.profile = sanitizeProfile(msg.profile, msg.name);
+      client.loadout = sanitizeLoadout(msg.loadout, client.profile.name);
+      client.preferredDuration = normalizeDuration(msg.durationSec ?? msg.matchDurationSec);
 
-      const room = createRoomWithPlayers(ws);
-      safeSend(ws, { type: 'room_created', roomCode: room.code });
+      const code = generateUniqueRoomCode();
+      rooms.set(code, {
+        code,
+        hostId: client.id,
+        durationSec: client.preferredDuration,
+        createdAt: now,
+      });
+      client.roomCode = code;
+      sendJson(client, {
+        type: 'room_created',
+        code,
+        roomCode: code,
+        durationSec: client.preferredDuration,
+      });
       return;
     }
 
-    if (msg.type === 'join_room') {
-      removeFromQueue(ws);
-      if (msg.profile) ws.profile = sanitizeProfile(msg.profile, 'Oyuncu 2');
-      const code = String(msg.roomCode || msg.code || '').trim();
+    case 'join_room': {
+      const code = sanitizeRoomCode(msg.code ?? msg.roomCode);
+      if (code.length < 4) {
+        sendJson(client, { type: 'room_error', message: 'Geçersiz oda kodu.' });
+        return;
+      }
       const room = rooms.get(code);
-
-      if (!room || room.started || room.players.length >= 2 || room.players[0].ws === ws) {
-        safeSend(ws, { type: 'room_error', message: 'Oda bulunamadı veya dolu.' });
+      if (!room) {
+        sendJson(client, { type: 'room_error', message: 'Oda bulunamadı veya kapandı.' });
+        return;
+      }
+      if (room.hostId === client.id) {
+        sendJson(client, { type: 'room_error', message: 'Kendi odana zaten bağlısın.' });
+        return;
+      }
+      const host = clients.get(room.hostId);
+      if (!host || host.ws.readyState !== WebSocket.OPEN || host.matchId) {
+        rooms.delete(code);
+        sendJson(client, { type: 'room_error', message: 'Oda sahibi çevrimdışı.' });
         return;
       }
 
-      leaveRoom(ws);
-      ws.roomCode = code;
-      ws.playerIndex = 1;
-      room.players.push({
-        ws,
-        profile: ws.profile,
-        lastAimAt: 0,
-        lastPrankAt: 0
+      handleClientLeaveOrDisconnect(client, false);
+      client.profile = sanitizeProfile(msg.profile, msg.name);
+      client.loadout = sanitizeLoadout(msg.loadout, client.profile.name);
+      startMatch(host, client, room.durationSec, code, 0);
+      return;
+    }
+
+    case 'leave_match': {
+      handleClientLeaveOrDisconnect(client, false);
+      sendJson(client, { type: 'queue_left' });
+      broadcastPresence();
+      return;
+    }
+
+    case 'rematch': {
+      if (!client.matchId || client.playerIndex === null) return;
+      const match = matches.get(client.matchId);
+      if (!match || !match.finished) return;
+
+      const myIdx = client.playerIndex;
+      const opp = match.players[1 - myIdx];
+      if (!opp || opp.ws.readyState !== WebSocket.OPEN || opp.matchId !== match.id) {
+        sendJson(client, { type: 'room_error', message: 'Rakip odadan ayrıldı.' });
+        detachAndDeleteMatch(match);
+        return;
+      }
+
+      match.rematchReady[myIdx] = true;
+      if (match.rematchReady[0] && match.rematchReady[1]) {
+        const [p0, p1] = match.players;
+        const nextStarter = match.firstStarter === 0 ? 1 : 0;
+        const dur = match.durationSec;
+        const rc = match.roomCode;
+        detachAndDeleteMatch(match);
+        startMatch(p0, p1, dur, rc, nextStarter);
+      } else {
+        sendJson(opp, { type: 'opp_rematch' });
+      }
+      return;
+    }
+
+    default:
+      break;
+  }
+
+  if (!client.matchId || client.playerIndex === null) return;
+  const match = matches.get(client.matchId);
+  if (!match || match.finished) return;
+
+  const myIdx = client.playerIndex;
+  const opp = match.players[1 - myIdx];
+
+  switch (type) {
+    case 'aim': {
+      const x = isFiniteNum(msg.x) ? clamp(msg.x, -HALF_W + 0.5, HALF_W - 0.5) : null;
+      const angle = isFiniteNum(msg.angle) ? clamp(msg.angle, -Math.PI, Math.PI) : null;
+      const dragging = Boolean(msg.dragging);
+      sendJson(opp, { type: 'opp_aim', playerIndex: myIdx, x, angle, dragging });
+      return;
+    }
+
+    case 'shoot': {
+      if (match.activePlayer !== myIdx || match.turnShooting) return;
+      const reqTurnId = Number(msg.turnId);
+      if (Number.isFinite(reqTurnId) && reqTurnId !== match.turnId) return;
+
+      const x = isFiniteNum(msg.x) ? clamp(msg.x, -HALF_W + 0.5, HALF_W - 0.5) : 0;
+      const angle = isFiniteNum(msg.angle) ? clamp(msg.angle, -Math.PI + 0.12, -0.12) : -Math.PI / 2;
+      const vx = isFiniteNum(msg.vx) ? clamp(msg.vx, -60, 60) : Math.cos(angle) * 19;
+      const vz = isFiniteNum(msg.vz) ? clamp(msg.vz, -60, 60) : Math.sin(angle) * 19;
+
+      const rawOrbs = Array.isArray(msg.orbs) ? msg.orbs : [];
+      const sanitizedOrbs = [];
+      for (let i = 0; i < FAIR_RULES.orbs; i++) {
+        const candidate = typeof rawOrbs[i] === 'string' ? rawOrbs[i] : 'normal';
+        sanitizedOrbs.push(VALID_ORB_ELEMS.has(candidate) ? candidate : 'normal');
+      }
+
+      match.turnShooting = true;
+      scheduleTurnWatchdog(match, VOLLEY_WATCHDOG_MS);
+
+      sendJson(opp, {
+        type: 'opp_shoot',
+        turnId: match.turnId,
+        playerIndex: myIdx,
+        x,
+        angle,
+        vx,
+        vz,
+        power: 1,
+        orbs: sanitizedOrbs,
       });
-      startMatch(room);
       return;
     }
 
-    const room = ws.roomCode ? rooms.get(ws.roomCode) : null;
-    if (!room || !room.started) return;
+    case 'turn_end': {
+      if (match.activePlayer !== myIdx) return;
+      const reqTurnId = Number(msg.turnId);
+      if (Number.isFinite(reqTurnId) && reqTurnId !== match.turnId) return;
 
-    const pIdx = ws.playerIndex;
-    const player = room.players[pIdx];
-    const opponent = room.players[1 - pIdx];
-    if (!player || !opponent) return;
+      const brokenIds = Array.isArray(msg.brokenStoneIds) ? msg.brokenStoneIds : [];
+      const stoneStates = Array.isArray(msg.stoneStates) ? msg.stoneStates : [];
+      const nextLauncherX = isFiniteNum(msg.nextLauncherX) ? msg.nextLauncherX : null;
 
-    // Sohbet ve sesli görüşme iletimi
-    if (msg.type === 'speech_text') {
-      const text = String(msg.text || '').slice(0, 90);
-      safeSend(opponent.ws, { type: 'opp_speech', text, sender: player.profile.name });
-      return;
-    }
-    if (msg.type === 'voice_state') {
-      safeSend(opponent.ws, { type: 'opp_voice_state', active: !!msg.active, speaking: !!msg.speaking });
-      return;
-    }
-    if (['rtc_offer', 'rtc_answer', 'rtc_ice'].includes(msg.type)) {
-      safeSend(opponent.ws, { type: msg.type, payload: msg.payload });
+      advanceTurn(match, myIdx, brokenIds, stoneStates, nextLauncherX);
       return;
     }
 
-    if (msg.type === 'aim') {
-      if (room.finished || pIdx !== room.activePlayer || room.turnState !== 'aiming') return;
-      const now = Date.now();
-      // Nişan bırakma paketi (dragging: false) asla elenmez
-      if (msg.dragging !== false && now - player.lastAimAt < 75) return;
-      player.lastAimAt = now;
+    case 'prank':
+    case 'prank_pie':
+    case 'prank_gun':
+    case 'prank_glove':
+    case 'prank_horn':
+    case 'prank_slap':
+    case 'prank_coffee': {
+      const rawKind = (type === 'prank' ? String(msg.kind ?? msg.prank ?? '') : type.slice(6))
+        .replace(/^prank_/, '')
+        .toLowerCase();
+      if (!PRANK_KINDS.includes(rawKind)) return;
 
-      safeSend(opponent.ws, {
-        type: 'aim',
-        turnId: room.turnId,
-        x: msg.x,
-        angle: msg.angle,
-        aimX: msg.aimX,
-        aimZ: msg.aimZ,
-        dragging: msg.dragging
-      });
-      return;
-    }
-
-    if (msg.type === 'shoot') {
-      if (room.finished) return;
-      if (pIdx !== room.activePlayer) return;
-      if (msg.turnId !== undefined && msg.turnId !== room.turnId) return;
-      if (room.turnState !== 'aiming') return;
-
-      room.turnState = 'shooting';
-      startTurnTimer(room, MATCH_RULES.shotTimeoutSec * 1000, 'shot_timeout');
-
-      safeSend(opponent.ws, {
-        type: 'shoot',
-        turnId: room.turnId,
-        playerIndex: pIdx,
-        x: msg.x,
-        angle: msg.angle,
-        vx: msg.vx,
-        vz: msg.vz,
-        power: msg.power
-      });
-      return;
-    }
-
-    if (msg.type === 'turn_end') {
-      if (room.finished) return;
-      if (pIdx !== room.activePlayer) return;
-      if (msg.turnId !== room.turnId) return;
-
-      const states = Array.isArray(msg.stoneStates) ? msg.stoneStates : null;
-      advanceTurn(room, msg.brokenStoneIds || [], states, 'normal');
-      return;
-    }
-
-    if (msg.type === 'prank' || msg.type.startsWith('prank_')) {
-      const now = Date.now();
-      if (now - player.lastPrankAt < MATCH_RULES.prankCooldownMs) {
-        safeSend(ws, {
+      if (match.prankUsedThisTurn[myIdx] || match.prankCd[myIdx][rawKind] > 0) {
+        sendJson(client, {
           type: 'prank_cooldown',
-          remainingMs: MATCH_RULES.prankCooldownMs - (now - player.lastPrankAt)
+          kind: rawKind,
+          cooldown: match.prankCd[myIdx][rawKind],
+          message: '⏳ Bu tur şaka hakkını zaten kullandın!',
         });
         return;
       }
-      player.lastPrankAt = now;
-      safeSend(opponent.ws, { ...msg, fromPlayer: pIdx });
+
+      match.prankUsedThisTurn[myIdx] = true;
+      match.prankCd[myIdx][rawKind] = 2;
+      sendJson(opp, { type: 'prank', kind: rawKind, playerIndex: myIdx });
       return;
     }
 
-    if (msg.type === 'rematch' && room.finished) {
-      room.rematchVotes.add(pIdx);
-      safeSend(opponent.ws, { type: 'rematch_requested', by: pIdx });
-      if (room.rematchVotes.size === 2) {
-        startMatch(room);
-      }
+    case 'speech_text': {
+      const text = String(msg.text ?? '')
+        .replace(/[\u0000-\u001F\u007F]/g, '')
+        .trim()
+        .slice(0, 90);
+      if (!text) return;
+      sendJson(opp, { type: 'opp_speech', sender: client.profile.name, text });
+      return;
     }
-  });
 
-  ws.on('close', () => leaveRoom(ws));
+    case 'voice_state': {
+      sendJson(opp, {
+        type: 'opp_voice_state',
+        active: Boolean(msg.active),
+        speaking: Boolean(msg.speaking),
+      });
+      return;
+    }
+
+    case 'rtc_offer':
+    case 'rtc_answer':
+    case 'rtc_ice': {
+      if (!msg.payload || typeof msg.payload !== 'object') return;
+      sendJson(opp, { type, payload: msg.payload });
+      return;
+    }
+
+    default:
+      return;
+  }
+}
+
+// ============================================================================
+// HTTP + WEBSOCKET SUNUCU BAŞLATMA
+// ============================================================================
+
+const app = express();
+app.set('trust proxy', 1);
+app.disable('x-powered-by');
+
+// Harici HTML istemcilerinden /health erişimi için CORS
+app.use((_req, res, next) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+  next();
 });
 
-const keepAliveInterval = setInterval(() => {
-  wss.clients.forEach((ws) => {
-    if (!ws.isAlive) return ws.terminate();
-    ws.isAlive = false;
-    ws.ping();
+app.get('/health', (_req, res) => {
+  res.json({
+    ok: true,
+    status: 'ok',
+    online: clients.size,
+    queue: queue.length,
+    rooms: rooms.size,
+    activeMatches: matches.size,
+    uptimeSec: Math.round(process.uptime()),
   });
-}, 25000);
+});
 
-wss.on('close', () => clearInterval(keepAliveInterval));
+// İstersen tek HTML dosyasını bu klasöre "index.html" veya "public/index.html" olarak koyarsan otomatik sunar
+const publicDir = path.join(__dirname, 'public');
+if (fs.existsSync(publicDir)) {
+  app.use(express.static(publicDir, { maxAge: '1h' }));
+}
 
-server.listen(PORT, () => {
-  console.log(`Server listening on port ${PORT}`);
+app.get('/', (_req, res) => {
+  const candidates = [
+    path.join(__dirname, 'public', 'index.html'),
+    path.join(__dirname, 'index.html'),
+    path.join(__dirname, 'prism-breach-3d.html'),
+  ];
+  for (const file of candidates) {
+    if (fs.existsSync(file)) {
+      res.sendFile(file);
+      return;
+    }
+  }
+  res.json({
+    ok: true,
+    service: 'Prism Breach 3D 1v1 WebSocket Server',
+    wsEndpoint: '/ws',
+    online: clients.size,
+  });
+});
+
+const server = http.createServer(app);
+
+const wss = new WebSocketServer({
+  server,
+  path: '/ws',
+  perMessageDeflate: false,
+  maxPayload: MAX_WS_PAYLOAD_BYTES,
+});
+
+wss.on('connection', (ws, req) => {
+  try {
+    req.socket.setNoDelay(true);
+  } catch {}
+
+  const id = crypto.randomUUID();
+  const session = {
+    id,
+    ws,
+    isAlive: true,
+    profile: { name: 'Oyuncu', avatar: '🎯' },
+    loadout: {
+      name: 'Oyuncu',
+      cannonId: 'classic',
+      cookieId: null,
+      characterId: 'robot',
+      refereeId: 'classic',
+      orbId: 'mix',
+    },
+    preferredDuration: DEFAULT_DURATION_SEC,
+    inQueue: false,
+    roomCode: null,
+    matchId: null,
+    playerIndex: null,
+    rateWindowStart: Date.now(),
+    rateCount: 0,
+  };
+
+  clients.set(id, session);
+
+  sendJson(session, {
+    type: 'welcome',
+    peerId: id,
+    onlineCount: clients.size,
+    queueCount: queue.length,
+  });
+  broadcastPresence();
+
+  ws.on('pong', () => {
+    session.isAlive = true;
+  });
+
+  ws.on('message', (data) => {
+    session.isAlive = true;
+    handleMessage(session, data);
+  });
+
+  ws.on('close', () => {
+    handleClientLeaveOrDisconnect(session, true);
+    clients.delete(id);
+    broadcastPresence();
+  });
+
+  ws.on('error', () => {});
+});
+
+const heartbeat = setInterval(() => {
+  const now = Date.now();
+  for (const [code, room] of rooms.entries()) {
+    if (now - room.createdAt > 15 * 60 * 1000) {
+      rooms.delete(code);
+    }
+  }
+  for (const session of clients.values()) {
+    if (!session.isAlive) {
+      try {
+        session.ws.terminate();
+      } catch {}
+      continue;
+    }
+    session.isAlive = false;
+    try {
+      session.ws.ping();
+    } catch {}
+  }
+}, HEARTBEAT_INTERVAL_MS);
+
+wss.on('close', () => {
+  clearInterval(heartbeat);
+});
+
+server.listen(PORT, '0.0.0.0', () => {
+  console.log(`[Prism Breach 3D] 1v1 Server listening on http://0.0.0.0:${PORT} (WS: /ws)`);
 });
