@@ -100,26 +100,13 @@ function generateSymmetricStones(roundNumber = 1) {
     const nx = Math.max(-0.82, Math.min(0.82, Number((slot.nx + jitterX).toFixed(3))));
     const nz = Math.max(-0.78, Math.min(-0.08, Number((slot.nz + jitterZ).toFixed(3))));
 
-    stones.push({
-      id: `r${roundNumber}_s${idCounter++}`,
-      nx,
-      nz,
-      hp,
-      maxHp: hp,
-      type,
-      points,
-      alive: true
-    });
-
+    const base = { hp, maxHp: hp, type, points, alive: true };
+    stones.push({ id: `r${roundNumber}_s${idCounter++}`, nx, nz, ...base });
     stones.push({
       id: `r${roundNumber}_s${idCounter++}`,
       nx: Number((-nx).toFixed(3)),
       nz: Number((-nz).toFixed(3)),
-      hp,
-      maxHp: hp,
-      type,
-      points,
-      alive: true
+      ...base
     });
   });
 
@@ -156,6 +143,26 @@ function cleanupRoom(roomCode) {
     }
   });
   rooms.delete(roomCode);
+}
+
+// Oyuncu çıkınca (buton ya da bağlantı kopması) rakip hükmen kazanır
+function leaveRoom(ws) {
+  removeFromQueue(ws);
+  const room = ws.roomCode ? rooms.get(ws.roomCode) : null;
+  if (!room) return;
+  const idx = room.players.findIndex((p) => p.ws === ws);
+  const opponent = room.players[1 - idx];
+  if (opponent && room.started && !room.finished) {
+    safeSend(opponent.ws, {
+      type: 'match_over',
+      reason: 'opponent_left',
+      scores: room.scores,
+      turnsTaken: room.turnsTaken,
+      profiles: room.players.map((p) => p.profile),
+      winner: 1 - idx
+    });
+  }
+  cleanupRoom(room.code);
 }
 
 function startTurnTimer(room, durationMs, timeoutReason) {
@@ -244,20 +251,21 @@ function advanceTurn(room, brokenStoneIds = [], stoneStates = null, reason = 'no
 
   const shooter = room.activePlayer;
   const stoneMap = new Map(room.stones.map((s) => [s.id, s]));
+  const breakStone = (st) => {
+    st.alive = false;
+    st.hp = 0;
+    room.scores[shooter] += st.points;
+  };
 
   // 1. Önce kırıldığı bildirilen taşları düş
   if (Array.isArray(brokenStoneIds)) {
     new Set(brokenStoneIds).forEach((id) => {
       const st = stoneMap.get(id);
-      if (st && st.alive) {
-        st.alive = false;
-        st.hp = 0;
-        room.scores[shooter] += st.points;
-      }
+      if (st && st.alive) breakStone(st);
     });
   }
 
-  // 2. Atış yapan oyuncunun bildirdiği kesin masa durumunu (hayatta kalan taş + can) senkronla
+  // 2. Atış yapanın bildirdiği kesin masa durumunu senkronla
   if (Array.isArray(stoneStates)) {
     const aliveFromShooter = new Map();
     stoneStates.forEach((item) => {
@@ -269,23 +277,13 @@ function advanceTurn(room, brokenStoneIds = [], stoneStates = null, reason = 'no
     room.stones.forEach((st) => {
       if (!st.alive) return;
       if (!aliveFromShooter.has(st.id)) {
-        // Atışı yapanın ekranında bu taş artık yoksa kesin kırılmıştır
-        st.alive = false;
-        st.hp = 0;
-        room.scores[shooter] += st.points;
-      } else {
-        const reportedHp = Math.floor(aliveFromShooter.get(st.id));
-        if (!Number.isNaN(reportedHp)) {
-          if (reportedHp <= 0) {
-            st.alive = false;
-            st.hp = 0;
-            room.scores[shooter] += st.points;
-          } else {
-            // Can sadece düşebilir, artamaz
-            st.hp = Math.min(st.hp, reportedHp);
-          }
-        }
+        breakStone(st);
+        return;
       }
+      const reportedHp = Math.floor(aliveFromShooter.get(st.id));
+      if (Number.isNaN(reportedHp)) return;
+      if (reportedHp <= 0) breakStone(st);
+      else st.hp = Math.min(st.hp, reportedHp); // Can sadece düşebilir
     });
   }
 
@@ -296,10 +294,9 @@ function advanceTurn(room, brokenStoneIds = [], stoneStates = null, reason = 'no
     return;
   }
 
-  // 3. Masa tamamen temizlendiyse anında yeni 180° simetrik taşlar üret
+  // 3. Masa tamamen temizlendiyse yeni 180° simetrik taşlar üret
   let boardRefreshed = false;
-  const aliveCount = room.stones.filter((s) => s.alive && s.hp > 0).length;
-  if (aliveCount === 0) {
+  if (!room.stones.some((s) => s.alive && s.hp > 0)) {
     room.boardRound += 1;
     room.stones = generateSymmetricStones(room.boardRound);
     boardRefreshed = true;
@@ -315,7 +312,6 @@ function advanceTurn(room, brokenStoneIds = [], stoneStates = null, reason = 'no
   const remainingSec = Math.max(0, Math.ceil((room.matchEndAt - Date.now()) / 1000));
   const syncedStones = serializeStones(room.stones);
 
-  // Her tur değişiminde kesin taş listesini (konum + güncel HP) İKİ TELEFONA DA yolla
   broadcast(room, {
     type: 'turn_change',
     turnId: room.turnId,
@@ -409,9 +405,13 @@ wss.on('connection', (ws) => {
       return;
     }
 
+    if (msg.type === 'leave_match') {
+      leaveRoom(ws);
+      return;
+    }
+
     if (msg.type === 'quick_match' || msg.type === 'find_match') {
-      removeFromQueue(ws);
-      if (ws.roomCode) cleanupRoom(ws.roomCode);
+      leaveRoom(ws);
       if (msg.profile) ws.profile = sanitizeProfile(msg.profile, 'Oyuncu');
 
       if (quickMatchQueue.length > 0) {
@@ -429,8 +429,7 @@ wss.on('connection', (ws) => {
     }
 
     if (msg.type === 'create_room') {
-      removeFromQueue(ws);
-      if (ws.roomCode) cleanupRoom(ws.roomCode);
+      leaveRoom(ws);
       if (msg.profile) ws.profile = sanitizeProfile(msg.profile, 'Oyuncu 1');
 
       const room = createRoomWithPlayers(ws);
@@ -444,11 +443,12 @@ wss.on('connection', (ws) => {
       const code = String(msg.roomCode || msg.code || '').trim();
       const room = rooms.get(code);
 
-      if (!room || room.started || room.players.length >= 2) {
+      if (!room || room.started || room.players.length >= 2 || room.players[0].ws === ws) {
         safeSend(ws, { type: 'room_error', message: 'Oda bulunamadı veya dolu.' });
         return;
       }
 
+      leaveRoom(ws);
       ws.roomCode = code;
       ws.playerIndex = 1;
       room.players.push({
@@ -469,10 +469,26 @@ wss.on('connection', (ws) => {
     const opponent = room.players[1 - pIdx];
     if (!player || !opponent) return;
 
+    // Sohbet ve sesli görüşme iletimi
+    if (msg.type === 'speech_text') {
+      const text = String(msg.text || '').slice(0, 90);
+      safeSend(opponent.ws, { type: 'opp_speech', text, sender: player.profile.name });
+      return;
+    }
+    if (msg.type === 'voice_state') {
+      safeSend(opponent.ws, { type: 'opp_voice_state', active: !!msg.active, speaking: !!msg.speaking });
+      return;
+    }
+    if (['rtc_offer', 'rtc_answer', 'rtc_ice'].includes(msg.type)) {
+      safeSend(opponent.ws, { type: msg.type, payload: msg.payload });
+      return;
+    }
+
     if (msg.type === 'aim') {
       if (room.finished || pIdx !== room.activePlayer || room.turnState !== 'aiming') return;
       const now = Date.now();
-      if (now - player.lastAimAt < 75) return;
+      // Nişan bırakma paketi (dragging: false) asla elenmez
+      if (msg.dragging !== false && now - player.lastAimAt < 75) return;
       player.lastAimAt = now;
 
       safeSend(opponent.ws, {
@@ -481,7 +497,8 @@ wss.on('connection', (ws) => {
         x: msg.x,
         angle: msg.angle,
         aimX: msg.aimX,
-        aimZ: msg.aimZ
+        aimZ: msg.aimZ,
+        dragging: msg.dragging
       });
       return;
     }
@@ -536,24 +553,12 @@ wss.on('connection', (ws) => {
       room.rematchVotes.add(pIdx);
       safeSend(opponent.ws, { type: 'rematch_requested', by: pIdx });
       if (room.rematchVotes.size === 2) {
-        startMatch(room, 1 - (room.turnsTaken[0] > 0 ? 0 : 1));
+        startMatch(room);
       }
     }
   });
 
-  ws.on('close', () => {
-    removeFromQueue(ws);
-    if (!ws.roomCode) return;
-
-    const room = rooms.get(ws.roomCode);
-    if (!room) return;
-
-    const opponent = room.players.find((p) => p.ws !== ws);
-    if (opponent) {
-      safeSend(opponent.ws, { type: 'opponent_left' });
-    }
-    cleanupRoom(ws.roomCode);
-  });
+  ws.on('close', () => leaveRoom(ws));
 });
 
 const keepAliveInterval = setInterval(() => {
