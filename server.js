@@ -6,9 +6,10 @@ const PORT = process.env.PORT || 3000;
 const MATCH_RULES = {
   orbs: 10,
   baseDmg: 1,
-  ballSpeed: 1.0,
+  ballSpeedMultiplier: 1.0, // Ham hız değil, sadece orijinal hızın çarpanı
+  fireIntervalMs: 55,       // Eski seri atış ritmi
   turnTimeSec: 20,
-  shotTimeoutSec: 18,
+  shotTimeoutSec: 15,
   matchDurationSec: 120,
   prankCooldownMs: 10000
 };
@@ -44,7 +45,6 @@ function sanitizeProfile(raw, fallbackName = 'Oyuncu') {
 
   if (typeof raw.avatar === 'string') {
     const trimmed = raw.avatar.trim();
-    // Sıkıştırılmış görsel (max ~25KB) veya hazır emoji/ikon kodu kabul edilir
     if (
       (trimmed.startsWith('data:image/') && trimmed.length <= 25000) ||
       trimmed.length <= 16
@@ -80,7 +80,7 @@ function generateSymmetricStones(roundNumber = 1) {
 
   const jitterX = (Math.random() - 0.5) * 0.08;
   const jitterZ = (Math.random() - 0.5) * 0.06;
-  const baseHp = 4 + Math.min(roundNumber * 2, 10);
+  const baseHp = 4 + Math.min((roundNumber - 1) * 2, 10);
 
   slots.forEach((slot, idx) => {
     let type = 'normal';
@@ -128,7 +128,7 @@ function generateSymmetricStones(roundNumber = 1) {
 
 function serializeStones(stones) {
   return stones
-    .filter((s) => s.alive)
+    .filter((s) => s.alive && s.hp > 0)
     .map(({ id, nx, nz, hp, maxHp, type, points }) => ({
       id, nx, nz, hp, maxHp, type, points
     }));
@@ -162,7 +162,7 @@ function startTurnTimer(room, durationMs, timeoutReason) {
   if (room.turnTimer) clearTimeout(room.turnTimer);
   room.turnTimer = setTimeout(() => {
     if (!rooms.has(room.code) || room.finished) return;
-    advanceTurn(room, [], timeoutReason);
+    advanceTurn(room, [], null, timeoutReason);
   }, durationMs);
 }
 
@@ -203,6 +203,7 @@ function startMatch(room, startingPlayer = Math.floor(Math.random() * 2)) {
   room.matchEndAt = room.startedAt + MATCH_RULES.matchDurationSec * 1000;
 
   const profiles = room.players.map((p) => p.profile);
+  const currentStones = serializeStones(room.stones);
 
   room.players.forEach((p, idx) => {
     p.lastAimAt = 0;
@@ -217,7 +218,8 @@ function startMatch(room, startingPlayer = Math.floor(Math.random() * 2)) {
       profiles,
       scores: room.scores,
       turnsTaken: room.turnsTaken,
-      stones: serializeStones(room.stones),
+      stones: currentStones,
+      remainingSec: MATCH_RULES.matchDurationSec,
       matchDurationSec: MATCH_RULES.matchDurationSec,
       serverNow: Date.now()
     });
@@ -229,26 +231,60 @@ function startMatch(room, startingPlayer = Math.floor(Math.random() * 2)) {
     broadcast(room, {
       type: 'time_expired',
       turnsTaken: room.turnsTaken,
-      activePlayer: room.activePlayer
+      activePlayer: room.activePlayer,
+      remainingSec: 0
     });
   }, MATCH_RULES.matchDurationSec * 1000);
 
   startTurnTimer(room, (MATCH_RULES.turnTimeSec + 2) * 1000, 'aim_timeout');
 }
 
-function advanceTurn(room, brokenStoneIds = [], reason = 'normal') {
+function advanceTurn(room, brokenStoneIds = [], stoneStates = null, reason = 'normal') {
   if (room.finished) return;
 
   const shooter = room.activePlayer;
+  const stoneMap = new Map(room.stones.map((s) => [s.id, s]));
 
-  if (Array.isArray(brokenStoneIds) && brokenStoneIds.length > 0) {
-    const stoneMap = new Map(room.stones.map((s) => [s.id, s]));
-    const uniqueIds = new Set(brokenStoneIds);
-    uniqueIds.forEach((id) => {
+  // 1. Önce kırıldığı bildirilen taşları düş
+  if (Array.isArray(brokenStoneIds)) {
+    new Set(brokenStoneIds).forEach((id) => {
       const st = stoneMap.get(id);
       if (st && st.alive) {
         st.alive = false;
+        st.hp = 0;
         room.scores[shooter] += st.points;
+      }
+    });
+  }
+
+  // 2. Atış yapan oyuncunun bildirdiği kesin masa durumunu (hayatta kalan taş + can) senkronla
+  if (Array.isArray(stoneStates)) {
+    const aliveFromShooter = new Map();
+    stoneStates.forEach((item) => {
+      if (item && typeof item.id === 'string') {
+        aliveFromShooter.set(item.id, Number(item.hp));
+      }
+    });
+
+    room.stones.forEach((st) => {
+      if (!st.alive) return;
+      if (!aliveFromShooter.has(st.id)) {
+        // Atışı yapanın ekranında bu taş artık yoksa kesin kırılmıştır
+        st.alive = false;
+        st.hp = 0;
+        room.scores[shooter] += st.points;
+      } else {
+        const reportedHp = Math.floor(aliveFromShooter.get(st.id));
+        if (!Number.isNaN(reportedHp)) {
+          if (reportedHp <= 0) {
+            st.alive = false;
+            st.hp = 0;
+            room.scores[shooter] += st.points;
+          } else {
+            // Can sadece düşebilir, artamaz
+            st.hp = Math.min(st.hp, reportedHp);
+          }
+        }
       }
     });
   }
@@ -260,12 +296,13 @@ function advanceTurn(room, brokenStoneIds = [], reason = 'normal') {
     return;
   }
 
-  const aliveCount = room.stones.filter((s) => s.alive).length;
-  let refreshedStones = null;
+  // 3. Masa tamamen temizlendiyse anında yeni 180° simetrik taşlar üret
+  let boardRefreshed = false;
+  const aliveCount = room.stones.filter((s) => s.alive && s.hp > 0).length;
   if (aliveCount === 0) {
     room.boardRound += 1;
     room.stones = generateSymmetricStones(room.boardRound);
-    refreshedStones = serializeStones(room.stones);
+    boardRefreshed = true;
   }
 
   room.turnId += 1;
@@ -276,7 +313,9 @@ function advanceTurn(room, brokenStoneIds = [], reason = 'normal') {
     room.timeExpired && room.turnsTaken[room.activePlayer] < room.turnsTaken[shooter];
 
   const remainingSec = Math.max(0, Math.ceil((room.matchEndAt - Date.now()) / 1000));
+  const syncedStones = serializeStones(room.stones);
 
+  // Her tur değişiminde kesin taş listesini (konum + güncel HP) İKİ TELEFONA DA yolla
   broadcast(room, {
     type: 'turn_change',
     turnId: room.turnId,
@@ -286,8 +325,9 @@ function advanceTurn(room, brokenStoneIds = [], reason = 'normal') {
     remainingSec,
     reason,
     isFinalEqualizingTurn,
-    aliveStoneIds: room.stones.filter((s) => s.alive).map((s) => s.id),
-    refreshedStones
+    boardRefreshed,
+    stones: syncedStones,
+    refreshedStones: boardRefreshed ? syncedStones : null
   });
 
   startTurnTimer(room, (MATCH_RULES.turnTimeSec + 2) * 1000, 'aim_timeout');
@@ -473,7 +513,8 @@ wss.on('connection', (ws) => {
       if (pIdx !== room.activePlayer) return;
       if (msg.turnId !== room.turnId) return;
 
-      advanceTurn(room, msg.brokenStoneIds || [], 'normal');
+      const states = Array.isArray(msg.stoneStates) ? msg.stoneStates : null;
+      advanceTurn(room, msg.brokenStoneIds || [], states, 'normal');
       return;
     }
 
