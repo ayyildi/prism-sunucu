@@ -20,7 +20,7 @@ const server = http.createServer((req, res) => {
   res.end(ok ? 'OK' : 'Not found');
 });
 
-const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 64 * 1024 });
+const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 128 * 1024 });
 
 const send = (ws, msg) => {
   if (ws && ws.readyState === 1) ws.send(JSON.stringify(msg));
@@ -28,11 +28,21 @@ const send = (ws, msg) => {
 const counts = () => ({ onlineCount: clients.size, queueCount: queue.length });
 const presence = () => clients.forEach((c) => send(c, { type: 'presence', ...counts() }));
 
-// Tüm alanlar korunur (ileride eklenen kostüm vb. de karşıya gider)
-const cleanLoadout = (l = {}) => ({
-  ...l,
-  name: String(l.name || 'Oyuncu').replace(/[<>]/g, '').slice(0, 18),
-});
+// Tüm alanlar korunur (karakter, hakem, ID ve küçük profil fotoğrafı)
+const cleanLoadout = (l = {}) => {
+  const safe = {
+    ...l,
+    name: String(l.name || 'Oyuncu').replace(/[<>]/g, '').slice(0, 18),
+  };
+  if (safe.playerId != null) {
+    safe.playerId = String(safe.playerId).replace(/[<>]/g, '').slice(0, 24);
+  }
+  // 40 KB üstündeki bozuk/büyük görselleri reddet ki maçta donma olmasın
+  if (typeof safe.avatar !== 'string' || safe.avatar.length > 40000) {
+    delete safe.avatar;
+  }
+  return safe;
+};
 
 // ---------------- Taşlar ----------------
 function makeStones(match, initial) {
@@ -64,6 +74,26 @@ const viewFor = (stones, seat) =>
     ? stones
     : stones.map((s) => ({ ...s, col: COLS - 1 - s.col, row: ROWS[ROWS.length - 1 - ROWS.indexOf(s.row)] }));
 
+function spawnWaveNow(match) {
+  if (!match || match.ended || match.stones.size >= 12) return;
+  clearTimeout(match.waveTimer);
+  match.waveTimer = null;
+  const wave = makeStones(match, false);
+  if (!wave.length) return;
+  match.players.forEach((p, seat) => send(p, { type: 'stones_wave', stones: viewFor(wave, seat) }));
+}
+
+function scheduleWaveAfterShot(match) {
+  if (!match || match.ended || match.stones.size >= 12) return;
+  clearTimeout(match.waveTimer);
+  // Masa tamamen boşaldıysa hemen indir; aksi halde atışın bitmesini bekle
+  if (match.stones.size === 0) {
+    spawnWaveNow(match);
+    return;
+  }
+  match.waveTimer = setTimeout(() => spawnWaveNow(match), 1800);
+}
+
 // ---------------- Maç ----------------
 function startMatch(a, b, roomCode) {
   const baseDmg = ((Number(a.loadout.baseDmg) || 10) + (Number(b.loadout.baseDmg) || 10)) / 2;
@@ -73,6 +103,8 @@ function startMatch(a, b, roomCode) {
     nextId: 0,
     baseHp: Math.max(24, Math.round(baseDmg * 3.1)),
     endsAt: Date.now() + DURATION * 1000,
+    waveTimer: null,
+    ended: false,
   };
   const stones = makeStones(match, true);
 
@@ -82,7 +114,7 @@ function startMatch(a, b, roomCode) {
       type: 'match_start',
       roomCode,
       isInitiator: seat === 0,
-      opponent: match.players[1 - seat].loadout, // karakter, hakem, top, kurabiye
+      opponent: match.players[1 - seat].loadout,
       duration: DURATION,
       stones: viewFor(stones, seat),
     });
@@ -91,13 +123,15 @@ function startMatch(a, b, roomCode) {
   match.timer = setInterval(() => {
     const timeLeft = Math.max(0, Math.ceil((match.endsAt - Date.now()) / 1000));
     match.players.forEach((p) => send(p, { type: 'timer_sync', timeLeft }));
-    // Süre bitince kazananı oyun, kırılan taş puanlarından hesaplar
     if (timeLeft === 0) endMatch(match, 'time');
   }, 1000);
 }
 
 function endMatch(match, reason, quitter) {
+  if (match.ended) return;
+  match.ended = true;
   clearInterval(match.timer);
+  clearTimeout(match.waveTimer);
   match.players.forEach((p) => {
     p.match = null;
     if (p !== quitter) send(p, { type: 'match_end', reason, winner: quitter ? 'player' : 'draw' });
@@ -174,12 +208,16 @@ function handle(ws, m) {
         send(opp, { type: 'opp_aim', ...mirrored, dragging: Boolean(m.dragging) });
         break;
       }
-      // Taş azaldıysa yeni dalga
-      if (match.stones.size < 12) {
-        const wave = makeStones(match, false);
-        match.players.forEach((p, seat) => send(p, { type: 'stones_wave', stones: viewFor(wave, seat) }));
+      // Atış anında bekleyen taş yenileme varsa ertele (asla atışa çarpma)
+      if (match.waveTimer) {
+        clearTimeout(match.waveTimer);
+        match.waveTimer = null;
       }
       send(opp, { type: 'opp_fire', ...mirrored, orbs: Array.isArray(m.orbs) ? m.orbs.slice(0, 28) : ['normal'] });
+      break;
+    }
+    case 'turn_end': {
+      if (match && match.stones.size < 12) spawnWaveNow(match);
       break;
     }
     case 'stone_damage': {
@@ -198,6 +236,7 @@ function handle(ws, m) {
           by: p === ws ? 'player' : 'rival',
         })
       );
+      if (broken && match.stones.size < 12) scheduleWaveAfterShot(match);
       break;
     }
     case 'speech_text':
@@ -207,13 +246,16 @@ function handle(ws, m) {
       send(opp, { type: 'opp_voice_state', active: Boolean(m.active), speaking: Boolean(m.speaking) });
       break;
 
-    // Şakalar, WebRTC sinyalleri ve hakem mesajları olduğu gibi iletilir
+    // Şakalar (prank_slap dahil), WebRTC sinyalleri ve hakem mesajları olduğu gibi iletilir
     default:
       if (/^(prank_|rtc_|referee_)/.test(m.type)) send(opp, m);
   }
 }
 
 wss.on('connection', (ws) => {
+  if (ws._socket && typeof ws._socket.setNoDelay === 'function') {
+    ws._socket.setNoDelay(true);
+  }
   ws.isAlive = true;
   clients.add(ws);
   send(ws, { type: 'welcome', peerId: Math.random().toString(36).slice(2, 10), ...counts() });
