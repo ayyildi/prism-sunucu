@@ -1,20 +1,18 @@
- const http = require('http');
+const http = require('http');
 const WebSocket = require('ws');
 
 const PORT = process.env.PORT || 3000;
 
-// --- ADİL 1v1 SABİT KURALLARI (Tek oyunculu güç farkını sıfırlar) ---
 const MATCH_RULES = {
-  orbs: 10,              // Her iki oyuncu için sabit top sayısı
-  baseDmg: 1,            // Her iki oyuncu için sabit vuruş hasarı
-  ballSpeed: 1.0,        // Eşit top hızı çarpanı
-  turnTimeSec: 20,       // Nişan alma süresi (AFK kilidi)
-  shotTimeoutSec: 18,    // Atış sonrası turn_end gelmezse güvenlik kilidi
-  matchDurationSec: 120, // Maç süresi (bitince eşit tur hakkı tamamlanır)
-  prankCooldownMs: 10000 // Ense vurma / kahve bekleme süresi (10 sn)
+  orbs: 10,
+  baseDmg: 1,
+  ballSpeed: 1.0,
+  turnTimeSec: 20,
+  shotTimeoutSec: 18,
+  matchDurationSec: 120,
+  prankCooldownMs: 10000
 };
 
-// Render sağlık kontrolü (HTTP)
 const server = http.createServer((req, res) => {
   res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
   res.end('Prizma Ihlali 3D Server OK');
@@ -35,6 +33,29 @@ function broadcast(room, data) {
   room.players.forEach((p) => safeSend(p.ws, data));
 }
 
+function sanitizeProfile(raw, fallbackName = 'Oyuncu') {
+  const safe = { name: fallbackName, avatar: '' };
+  if (!raw || typeof raw !== 'object') return safe;
+
+  if (typeof raw.name === 'string') {
+    const cleaned = raw.name.replace(/[<>]/g, '').trim().slice(0, 18);
+    if (cleaned.length >= 2) safe.name = cleaned;
+  }
+
+  if (typeof raw.avatar === 'string') {
+    const trimmed = raw.avatar.trim();
+    // Sıkıştırılmış görsel (max ~25KB) veya hazır emoji/ikon kodu kabul edilir
+    if (
+      (trimmed.startsWith('data:image/') && trimmed.length <= 25000) ||
+      trimmed.length <= 16
+    ) {
+      safe.avatar = trimmed;
+    }
+  }
+
+  return safe;
+}
+
 function generateRoomCode() {
   let code;
   do {
@@ -43,13 +64,10 @@ function generateRoomCode() {
   return code;
 }
 
-// --- 180° SİMETRİK MASA ÜRETİCİ (İki tarafa da birebir eşit taş/TNT/bonus) ---
 function generateSymmetricStones(roundNumber = 1) {
   const stones = [];
   let idCounter = 1;
 
-  // Yarım masada 7 taş üretip diğer yarıya 180° aynalar -> toplam 14 eşit taş
-  // nx: [-0.82, 0.82], nz: [-0.78, 0.78] (client kendi masa ölçüsüne çarpar)
   const slots = [
     { nx: -0.62, nz: -0.58 },
     { nx: -0.18, nz: -0.62 },
@@ -60,7 +78,6 @@ function generateSymmetricStones(roundNumber = 1) {
     { nx: -0.22, nz: -0.10 }
   ];
 
-  // Her yeni masada küçük adil varyasyon (ama iki tarafa birebir aynı uygulanır)
   const jitterX = (Math.random() - 0.5) * 0.08;
   const jitterZ = (Math.random() - 0.5) * 0.06;
   const baseHp = 4 + Math.min(roundNumber * 2, 10);
@@ -83,7 +100,6 @@ function generateSymmetricStones(roundNumber = 1) {
     const nx = Math.max(-0.82, Math.min(0.82, Number((slot.nx + jitterX).toFixed(3))));
     const nz = Math.max(-0.78, Math.min(-0.08, Number((slot.nz + jitterZ).toFixed(3))));
 
-    // 1. Yarı taş
     stones.push({
       id: `r${roundNumber}_s${idCounter++}`,
       nx,
@@ -95,7 +111,6 @@ function generateSymmetricStones(roundNumber = 1) {
       alive: true
     });
 
-    // 2. Yarı birebir 180° ayna taşı
     stones.push({
       id: `r${roundNumber}_s${idCounter++}`,
       nx: Number((-nx).toFixed(3)),
@@ -156,7 +171,7 @@ function finishMatch(room, reason = 'equal_turns_complete') {
   room.finished = true;
   clearRoomTimers(room);
 
-  let winner = -1; // -1 = berabere
+  let winner = -1;
   if (room.scores[0] > room.scores[1]) winner = 0;
   else if (room.scores[1] > room.scores[0]) winner = 1;
 
@@ -165,6 +180,7 @@ function finishMatch(room, reason = 'equal_turns_complete') {
     reason,
     scores: room.scores,
     turnsTaken: room.turnsTaken,
+    profiles: room.players.map((p) => p.profile),
     winner
   });
 }
@@ -178,13 +194,15 @@ function startMatch(room, startingPlayer = Math.floor(Math.random() * 2)) {
   room.boardRound = 1;
   room.turnId = 1;
   room.activePlayer = startingPlayer;
-  room.turnState = 'aiming'; // 'aiming' | 'shooting'
+  room.turnState = 'aiming';
   room.scores = [0, 0];
   room.turnsTaken = [0, 0];
   room.stones = generateSymmetricStones(room.boardRound);
   room.rematchVotes = new Set();
   room.startedAt = Date.now();
   room.matchEndAt = room.startedAt + MATCH_RULES.matchDurationSec * 1000;
+
+  const profiles = room.players.map((p) => p.profile);
 
   room.players.forEach((p, idx) => {
     p.lastAimAt = 0;
@@ -196,6 +214,7 @@ function startMatch(room, startingPlayer = Math.floor(Math.random() * 2)) {
       activePlayer: room.activePlayer,
       turnId: room.turnId,
       rules: MATCH_RULES,
+      profiles,
       scores: room.scores,
       turnsTaken: room.turnsTaken,
       stones: serializeStones(room.stones),
@@ -204,7 +223,6 @@ function startMatch(room, startingPlayer = Math.floor(Math.random() * 2)) {
     });
   });
 
-  // Süre bitince hemen kesmez; iki tarafın tur sayısı eşitlenince bitirir
   room.matchTimer = setTimeout(() => {
     if (!rooms.has(room.code) || room.finished) return;
     room.timeExpired = true;
@@ -223,7 +241,6 @@ function advanceTurn(room, brokenStoneIds = [], reason = 'normal') {
 
   const shooter = room.activePlayer;
 
-  // Sunucu taraflı tekil skor doğrulama (aynı taş iki kez puan veremez)
   if (Array.isArray(brokenStoneIds) && brokenStoneIds.length > 0) {
     const stoneMap = new Map(room.stones.map((s) => [s.id, s]));
     const uniqueIds = new Set(brokenStoneIds);
@@ -238,13 +255,11 @@ function advanceTurn(room, brokenStoneIds = [], reason = 'normal') {
 
   room.turnsTaken[shooter] += 1;
 
-  // Eşit hamle kontrolü: Süre dolduysa ve iki oyuncunun tur sayısı eşitse maçı bitir
   if (room.timeExpired && room.turnsTaken[0] === room.turnsTaken[1]) {
     finishMatch(room, 'time_up_equal_turns');
     return;
   }
 
-  // Tüm taşlar kırıldıysa yeni 180° simetrik masa üret
   const aliveCount = room.stones.filter((s) => s.alive).length;
   let refreshedStones = null;
   if (aliveCount === 0) {
@@ -253,7 +268,6 @@ function advanceTurn(room, brokenStoneIds = [], reason = 'normal') {
     refreshedStones = serializeStones(room.stones);
   }
 
-  // Bir sonraki sıraya geç (tek otorite turnId)
   room.turnId += 1;
   room.activePlayer = 1 - shooter;
   room.turnState = 'aiming';
@@ -283,7 +297,12 @@ function createRoomWithPlayers(ws0, ws1 = null) {
   const code = generateRoomCode();
   const room = {
     code,
-    players: [{ ws: ws0, lastAimAt: 0, lastPrankAt: 0 }],
+    players: [{
+      ws: ws0,
+      profile: ws0.profile || sanitizeProfile(null, 'Oyuncu 1'),
+      lastAimAt: 0,
+      lastPrankAt: 0
+    }],
     started: false,
     finished: false,
     timeExpired: false,
@@ -303,7 +322,12 @@ function createRoomWithPlayers(ws0, ws1 = null) {
   ws0.playerIndex = 0;
 
   if (ws1) {
-    room.players.push({ ws: ws1, lastAimAt: 0, lastPrankAt: 0 });
+    room.players.push({
+      ws: ws1,
+      profile: ws1.profile || sanitizeProfile(null, 'Oyuncu 2'),
+      lastAimAt: 0,
+      lastPrankAt: 0
+    });
     ws1.roomCode = code;
     ws1.playerIndex = 1;
   }
@@ -316,11 +340,11 @@ function removeFromQueue(ws) {
   quickMatchQueue = quickMatchQueue.filter((client) => client !== ws && client.readyState === WebSocket.OPEN);
 }
 
-// --- WEBSOCKET BAĞLANTI YÖNETİMİ ---
 wss.on('connection', (ws) => {
   ws.isAlive = true;
   ws.roomCode = null;
   ws.playerIndex = null;
+  ws.profile = sanitizeProfile(null, 'Oyuncu');
 
   ws.on('pong', () => {
     ws.isAlive = true;
@@ -335,16 +359,20 @@ wss.on('connection', (ws) => {
     }
     if (!msg || typeof msg.type !== 'string') return;
 
-    // 1. Canlı Ping Ölçümü
     if (msg.type === 'ping') {
       safeSend(ws, { type: 'pong', t: msg.t, serverNow: Date.now() });
       return;
     }
 
-    // 2. Hızlı Eşleşme
+    if (msg.type === 'update_profile') {
+      ws.profile = sanitizeProfile(msg.profile, ws.profile.name);
+      return;
+    }
+
     if (msg.type === 'quick_match' || msg.type === 'find_match') {
       removeFromQueue(ws);
       if (ws.roomCode) cleanupRoom(ws.roomCode);
+      if (msg.profile) ws.profile = sanitizeProfile(msg.profile, 'Oyuncu');
 
       if (quickMatchQueue.length > 0) {
         const opponent = quickMatchQueue.shift();
@@ -360,19 +388,19 @@ wss.on('connection', (ws) => {
       return;
     }
 
-    // 3. Özel Oda Kurma
     if (msg.type === 'create_room') {
       removeFromQueue(ws);
       if (ws.roomCode) cleanupRoom(ws.roomCode);
+      if (msg.profile) ws.profile = sanitizeProfile(msg.profile, 'Oyuncu 1');
 
       const room = createRoomWithPlayers(ws);
       safeSend(ws, { type: 'room_created', roomCode: room.code });
       return;
     }
 
-    // 4. Özel Odaya Katılma
     if (msg.type === 'join_room') {
       removeFromQueue(ws);
+      if (msg.profile) ws.profile = sanitizeProfile(msg.profile, 'Oyuncu 2');
       const code = String(msg.roomCode || msg.code || '').trim();
       const room = rooms.get(code);
 
@@ -383,12 +411,16 @@ wss.on('connection', (ws) => {
 
       ws.roomCode = code;
       ws.playerIndex = 1;
-      room.players.push({ ws, lastAimAt: 0, lastPrankAt: 0 });
+      room.players.push({
+        ws,
+        profile: ws.profile,
+        lastAimAt: 0,
+        lastPrankAt: 0
+      });
       startMatch(room);
       return;
     }
 
-    // --- ODA İÇİ MAÇ MESAJLARI ---
     const room = ws.roomCode ? rooms.get(ws.roomCode) : null;
     if (!room || !room.started) return;
 
@@ -397,7 +429,6 @@ wss.on('connection', (ws) => {
     const opponent = room.players[1 - pIdx];
     if (!player || !opponent) return;
 
-    // 5. Nişan Senkronu (Gecikmeyi önlemek için sunucu tarafı 75ms koruma)
     if (msg.type === 'aim') {
       if (room.finished || pIdx !== room.activePlayer || room.turnState !== 'aiming') return;
       const now = Date.now();
@@ -415,7 +446,6 @@ wss.on('connection', (ws) => {
       return;
     }
 
-    // 6. Atış (Sadece sırası gelen oyuncu + geçerli turnId + 'aiming' durumu)
     if (msg.type === 'shoot') {
       if (room.finished) return;
       if (pIdx !== room.activePlayer) return;
@@ -423,7 +453,6 @@ wss.on('connection', (ws) => {
       if (room.turnState !== 'aiming') return;
 
       room.turnState = 'shooting';
-      // Atış uzun sürerse veya istemci donarsa 18sn sonra sıra kilitlenmeden ilerlesin
       startTurnTimer(room, MATCH_RULES.shotTimeoutSec * 1000, 'shot_timeout');
 
       safeSend(opponent.ws, {
@@ -439,7 +468,6 @@ wss.on('connection', (ws) => {
       return;
     }
 
-    // 7. Sıra Bitişi (turnId kilidi: çift/gecikmiş paketler sırayı ASLA atlatamaz)
     if (msg.type === 'turn_end') {
       if (room.finished) return;
       if (pIdx !== room.activePlayer) return;
@@ -449,7 +477,6 @@ wss.on('connection', (ws) => {
       return;
     }
 
-    // 8. Emoji / Şaka İletimi (Ense vurma, kahve vb. - 10sn spam kilidi)
     if (msg.type === 'prank' || msg.type.startsWith('prank_')) {
       const now = Date.now();
       if (now - player.lastPrankAt < MATCH_RULES.prankCooldownMs) {
@@ -464,12 +491,10 @@ wss.on('connection', (ws) => {
       return;
     }
 
-    // 9. Rövanş
     if (msg.type === 'rematch' && room.finished) {
       room.rematchVotes.add(pIdx);
       safeSend(opponent.ws, { type: 'rematch_requested', by: pIdx });
       if (room.rematchVotes.size === 2) {
-        // Rövanşta başlayan oyuncuyu değiştir (tam adalet)
         startMatch(room, 1 - (room.turnsTaken[0] > 0 ? 0 : 1));
       }
     }
@@ -490,7 +515,6 @@ wss.on('connection', (ws) => {
   });
 });
 
-// Render bağlantısını canlı tutma (25 saniyede bir heartbeat)
 const keepAliveInterval = setInterval(() => {
   wss.clients.forEach((ws) => {
     if (!ws.isAlive) return ws.terminate();
